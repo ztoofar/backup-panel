@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Col, Form, Input, InputNumber, Modal, Row, Space, Typography, message } from 'antd';
+import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Row, Space, Typography } from 'antd';
 import { ApiOutlined, CloudDownloadOutlined, LockOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 import type { DashboardData, UpdateCheckResult } from '../types';
@@ -21,6 +21,7 @@ function parseListenAddr(addr: string): { host: string; port: number } {
 }
 
 export default function SystemPage({ data, onRefresh, onLogout }: Props) {
+  const { message, modal } = App.useApp();
   const [serverForm] = Form.useForm();
   const [updForm] = Form.useForm();
   const [pwdForm] = Form.useForm();
@@ -39,7 +40,7 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
   }, [data.listen_addr, data.update, serverForm, updForm]);
 
   const handleSaveServer = (values: { host: string; port: number }) => {
-    Modal.confirm({
+    modal.confirm({
       title: `确认将面板监听端口修改为 ${values.port} 并重启？`,
       content: '保存后服务将自动重启并使用新端口监听，请确保服务器防火墙/安全组已放行新端口。',
       onOk: async () => {
@@ -104,11 +105,12 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
   };
 
   const handleApply = () => {
-    Modal.confirm({
+    modal.confirm({
       title: '确认在线更新并重启服务？',
       content: '面板将下载最新版本二进制并热替换当前程序，随后由 systemd 自动重启（约需 3~5 秒）。',
       onOk: async () => {
         setApplying(true);
+        const hideLoading = message.loading('正在通过配置的网络/代理下载新版本，请稍候...', 0);
         try {
           const cfg = updForm.getFieldsValue();
           const res = await apiRequest<{ message?: string }>('/api/system/update/apply', {
@@ -116,6 +118,7 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(cfg),
           });
+          hideLoading();
           message.success(res.message || '更新成功，正在等待服务重启...');
           setTimeout(() => {
             const timer = setInterval(async () => {
@@ -132,6 +135,7 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
             }, 2000);
           }, 2000);
         } catch (e) {
+          hideLoading();
           message.error(e instanceof Error ? e.message : '更新失败');
           setApplying(false);
         }

@@ -1,4 +1,4 @@
-import { Button, Card, Col, Collapse, Progress, Row, Space, Statistic, Table, Tag, Typography, message } from 'antd';
+import { App, Button, Card, Col, Collapse, Progress, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
 import {
   CloudUploadOutlined,
   PlayCircleOutlined,
@@ -19,6 +19,7 @@ interface Props {
 }
 
 export default function OverviewPage({ data, onRefresh }: Props) {
+  const { message } = App.useApp();
   const triggerBackup = async (uploadBaidu: boolean) => {
     try {
       await apiRequest('/api/run/backup', {

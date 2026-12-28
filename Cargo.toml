@@ -1,6 +1,6 @@
 [package]
 name = "backup-panel"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "轻量级服务器自动化备份与百度网盘上传管理面板"
 

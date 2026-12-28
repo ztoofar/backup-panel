@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  App,
   Button,
   Card,
   Form,
@@ -12,7 +13,6 @@ import {
   Switch,
   Table,
   Tag,
-  message,
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
@@ -24,6 +24,7 @@ interface Props {
 }
 
 export default function TasksPage({ tasks, onRefresh }: Props) {
+  const { message } = App.useApp();
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<BackupTask | null>(null);
   const [saving, setSaving] = useState(false);

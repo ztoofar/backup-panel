@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
+  App,
   Button,
   Card,
   Col,
@@ -13,7 +14,6 @@ import {
   Switch,
   Typography,
   Upload,
-  message,
 } from 'antd';
 import {
   CloudUploadOutlined,
@@ -37,6 +37,7 @@ function genUploadId(): string {
 }
 
 export default function BaiduPage({ data, onRefresh }: Props) {
+  const { message } = App.useApp();
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
   const [authUrl, setAuthUrl] = useState('');

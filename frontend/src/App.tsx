@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  App as AntdApp,
   Badge,
   Button,
   ConfigProvider,
@@ -137,6 +138,7 @@ export default function App() {
         },
       }}
     >
+      <AntdApp>
       {checkingAuth ? (
         <div className="panel-shell login-shell">
           <Spin size="large" />
@@ -280,6 +282,7 @@ export default function App() {
           </Layout>
         </div>
       )}
+      </AntdApp>
     </ConfigProvider>
   );
 }

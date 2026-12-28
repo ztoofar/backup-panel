@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Card, Form, Input, Space, Typography, message } from 'antd';
+import { App, Button, Card, Form, Input, Space, Typography } from 'antd';
 import { CloudServerOutlined, LockOutlined, UserOutlined, BulbOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 import type { ThemeMode } from '../types';
@@ -11,6 +11,7 @@ interface Props {
 }
 
 export default function LoginPage({ theme, onCycleTheme, onSuccess }: Props) {
+  const { message } = App.useApp();
   const [loading, setLoading] = useState(false);
 
   const handleFinish = async (values: { username: string; password: string }) => {

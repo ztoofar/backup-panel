@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Card, Input, Select, Space, Switch, Typography, message } from 'antd';
+import { App, Button, Card, Input, Select, Space, Switch, Typography } from 'antd';
 import { ClearOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 
@@ -9,6 +9,7 @@ interface Props {
 }
 
 export default function LogsPage({ initialLevel, active }: Props) {
+  const { message } = App.useApp();
   const [level, setLevel] = useState(initialLevel || 'info');
   const [filterLevel, setFilterLevel] = useState('ALL');
   const [keyword, setKeyword] = useState('');

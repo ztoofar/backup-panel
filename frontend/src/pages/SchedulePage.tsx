@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Form, Input, Space, Switch, Tag, message } from 'antd';
+import { App, Button, Card, Form, Input, Space, Switch, Tag } from 'antd';
 import { BellOutlined, SaveOutlined, SendOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 import type { DashboardData } from '../types';
@@ -17,6 +17,7 @@ const CRON_PRESETS = [
 ];
 
 export default function SchedulePage({ data, onRefresh }: Props) {
+  const { message } = App.useApp();
   const [schedForm] = Form.useForm();
   const [wechatForm] = Form.useForm();
   const [savingSched, setSavingSched] = useState(false);
