@@ -17,9 +17,10 @@ use uuid::Uuid;
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
 use crate::backup;
 use crate::baidu;
-use crate::config::{BackupTask, BackupTaskKind, BaiduConfig, WechatConfig};
+use crate::config::{BackupTask, BackupTaskKind, BaiduConfig, UpdateConfig, WechatConfig};
 use crate::scheduler;
 use crate::state::AppState;
+use crate::updater;
 use crate::wechat;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -53,6 +54,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/run/backup", post(trigger_backup))
         .route("/api/run/upload-backup-dir", post(trigger_upload_dir))
         .route("/api/history", get(get_history))
+        // 在线更新与代理设置
+        .route("/api/system/version", get(get_version))
+        .route("/api/system/update/config", put(update_updater_config))
+        .route("/api/system/update/check", post(check_system_update))
+        .route("/api/system/update/apply", post(apply_system_update))
         .with_state(state)
 }
 
@@ -229,6 +235,7 @@ async fn get_dashboard(
     let baidu_status = baidu::token_status(&state.store);
 
     Ok(Json(json!({
+        "version": updater::CURRENT_VERSION,
         "is_running": state.is_running.load(Ordering::SeqCst),
         "next_run": next_run,
         "backup_dir": cfg.server.backup_dir,
@@ -237,6 +244,7 @@ async fn get_dashboard(
         "baidu": cfg.baidu,
         "baidu_status": baidu_status,
         "wechat": cfg.wechat,
+        "update": cfg.update,
         "backup_files": files,
         "history": history
     })))
@@ -620,4 +628,65 @@ async fn get_history(
     ensure_auth(&state, &headers).await?;
     let history = state.history.read().await.clone();
     Ok(Json(json!({ "history": history })))
+}
+
+async fn get_version() -> Json<Value> {
+    Json(json!({ "version": updater::CURRENT_VERSION }))
+}
+
+async fn update_updater_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let mut cfg = state.config.write().await;
+    cfg.update = req;
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn check_system_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Option<Json<UpdateConfig>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let update_cfg = match payload {
+        Some(Json(c)) => c,
+        None => state.config.read().await.update.clone(),
+    };
+    let info = updater::check_update(&update_cfg)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({ "ok": true, "update": info })))
+}
+
+async fn apply_system_update(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Option<Json<UpdateConfig>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    if state.is_running.load(Ordering::SeqCst) {
+        return Err(err_resp(
+            StatusCode::CONFLICT,
+            "当前有备份或上传任务正在运行，请等待完成后再更新",
+        ));
+    }
+    let update_cfg = match payload {
+        Some(Json(c)) => c,
+        None => state.config.read().await.update.clone(),
+    };
+    let info = updater::download_and_apply_update(&update_cfg)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": format!("已更新至 v{}，服务正在重启，请稍候...", info.latest_version),
+        "update": info
+    })))
 }

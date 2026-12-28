@@ -4,6 +4,7 @@ mod baidu;
 mod config;
 mod scheduler;
 mod state;
+mod updater;
 mod web;
 mod wechat;
 

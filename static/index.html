@@ -135,6 +135,7 @@
     <div class="topbar">
       <div style="display:flex;align-items:center;gap:12px;">
         <h1>Rust 服务器备份 & 百度网盘面板</h1>
+        <span id="versionBadge" class="badge b-info">v-</span>
         <span id="runBadge" class="badge b-info">空闲</span>
       </div>
       <div class="btn-group">
@@ -150,7 +151,7 @@
         <button class="tab-btn" data-tab="tasks" onclick="switchTab('tasks')">备份任务</button>
         <button class="tab-btn" data-tab="schedule" onclick="switchTab('schedule')">定时与通知</button>
         <button class="tab-btn" data-tab="baidu" onclick="switchTab('baidu')">百度网盘 & 上传</button>
-        <button class="tab-btn" data-tab="security" onclick="switchTab('security')">安全设置</button>
+        <button class="tab-btn" data-tab="security" onclick="switchTab('security')">系统与更新</button>
       </div>
 
       <!-- Tab 1: 总览 -->
@@ -378,8 +379,39 @@
         </div>
       </section>
 
-      <!-- Tab 5: 安全设置 -->
+      <!-- Tab 5: 系统与更新 -->
       <section id="tab-security" class="hidden">
+        <div class="card">
+          <h2>在线更新与代理设置</h2>
+          <form id="updateConfigForm">
+            <div class="form-row">
+              <div>
+                <label>HTTP / SOCKS5 代理地址（可选）</label>
+                <input id="updProxy" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
+              </div>
+              <div>
+                <label>GitHub 镜像加速前缀（可选）</label>
+                <input id="updMirror" type="text" placeholder="例如：https://gh-proxy.com/" />
+              </div>
+              <div>
+                <label>GitHub 仓库</label>
+                <input id="updRepo" type="text" value="ztoofar/backup-panel" />
+              </div>
+            </div>
+            <div class="btn-group">
+              <button class="btn" type="submit">保存更新配置</button>
+              <button class="btn btn-secondary" type="button" id="checkUpdateBtn" onclick="checkUpdate()">检查更新</button>
+              <button class="btn btn-success hidden" type="button" id="applyUpdateBtn" onclick="applyUpdate()">立即在线更新并重启</button>
+            </div>
+          </form>
+
+          <div id="updateResultBox" class="hidden" style="margin-top:14px;padding:14px;background:var(--panel-2);border-radius:8px;border:1px solid var(--border);">
+            <div id="updateSummary" style="font-weight:600;margin-bottom:6px;"></div>
+            <div id="updateDownloadUrl" class="mono muted" style="margin-bottom:8px;"></div>
+            <pre id="updateNotes" class="mono" style="white-space:pre-wrap;margin:0;color:var(--text);"></pre>
+          </div>
+        </div>
+
         <div class="card" style="max-width:460px;">
           <h2>修改管理员密码</h2>
           <form id="passwordForm">
@@ -469,6 +501,7 @@
     }
 
     function renderDashboard(d) {
+      document.getElementById('versionBadge').textContent = 'v' + (d.version || '-');
       const badge = document.getElementById('runBadge');
       if (d.is_running) {
         badge.textContent = '任务执行中...';
@@ -579,6 +612,12 @@
         document.getElementById('baiduRedirect').value = d.baidu.redirect_uri || 'oob';
         document.getElementById('baiduBasePath').value = d.baidu.remote_base_path || '/apps/homebackup/';
         document.getElementById('baiduOverwrite').checked = !!d.baidu.overwrite;
+
+        if (d.update) {
+          document.getElementById('updProxy').value = d.update.proxy_url || '';
+          document.getElementById('updMirror').value = d.update.github_mirror || '';
+          document.getElementById('updRepo').value = d.update.repo || 'ztoofar/backup-panel';
+        }
       }
     }
 
@@ -693,6 +732,70 @@
     async function logout() {
       await fetch('/api/auth/logout', { method: 'POST' });
       showLogin();
+    }
+
+    function collectUpdateCfg() {
+      return {
+        proxy_url: document.getElementById('updProxy').value.trim(),
+        github_mirror: document.getElementById('updMirror').value.trim(),
+        repo: document.getElementById('updRepo').value.trim() || 'ztoofar/backup-panel'
+      };
+    }
+
+    async function checkUpdate() {
+      const btn = document.getElementById('checkUpdateBtn');
+      const applyBtn = document.getElementById('applyUpdateBtn');
+      btn.disabled = true; btn.textContent = '检查中...';
+      try {
+        const res = await api('/api/system/update/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collectUpdateCfg())
+        });
+        const u = res.update;
+        document.getElementById('updateResultBox').classList.remove('hidden');
+        document.getElementById('updateSummary').textContent = u.has_update
+          ? `发现新版本：v${u.current_version} → v${u.latest_version}`
+          : `当前已是最新版本：v${u.current_version}（远端最新 v${u.latest_version}）`;
+        document.getElementById('updateDownloadUrl').textContent = '下载地址：' + u.download_url;
+        document.getElementById('updateNotes').textContent = u.release_notes || '无更新说明';
+        applyBtn.classList.remove('hidden');
+        applyBtn.textContent = u.has_update ? `立即更新至 v${u.latest_version} 并重启` : `重新安装 v${u.latest_version} 并重启`;
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = '检查更新';
+      }
+    }
+
+    async function applyUpdate() {
+      if (!confirm('确认下载新版本并自动重启面板服务？')) return;
+      const btn = document.getElementById('applyUpdateBtn');
+      btn.disabled = true; btn.textContent = '正在下载并替换程序...';
+      try {
+        const res = await api('/api/system/update/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collectUpdateCfg())
+        });
+        showToast(res.message || '更新成功，正在等待服务重启...');
+        btn.textContent = '等待服务重启...';
+        setTimeout(() => {
+          const waitTimer = setInterval(async () => {
+            try {
+              const r = await fetch('/api/system/version');
+              if (r.ok) {
+                clearInterval(waitTimer);
+                showToast('新版本已启动，即将刷新页面...');
+                setTimeout(() => location.reload(), 800);
+              }
+            } catch {}
+          }, 2000);
+        }, 2000);
+      } catch (e) {
+        showToast(e.message);
+        btn.disabled = false; btn.textContent = '立即在线更新并重启';
+      }
     }
 
     // 表单事件绑定
@@ -839,6 +942,18 @@
         showToast(res.message || '上传完成');
       } catch (err) { showToast(err.message); }
       finally { btn.disabled = false; btn.textContent = '立即上传'; }
+    });
+
+    document.getElementById('updateConfigForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('/api/system/update/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(collectUpdateCfg())
+        });
+        showToast('更新与代理设置已保存');
+      } catch (err) { showToast(err.message); }
     });
 
     document.getElementById('passwordForm').addEventListener('submit', async e => {

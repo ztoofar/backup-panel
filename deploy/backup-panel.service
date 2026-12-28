@@ -11,7 +11,7 @@ Environment=PANEL_LISTEN=0.0.0.0:8080
 Environment=PANEL_DATA_DIR=/opt/backup-panel/data
 Environment=RUST_LOG=info
 Restart=always
-RestartSec=5
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

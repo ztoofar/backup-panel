@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub tasks: Vec<BackupTask>,
     pub baidu: BaiduConfig,
     pub wechat: WechatConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +86,32 @@ pub struct BaiduConfig {
 pub struct WechatConfig {
     pub enabled: bool,
     pub webhook_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub github_mirror: String,
+}
+
+fn default_update_repo() -> String {
+    "ztoofar/backup-panel".into()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            repo: default_update_repo(),
+            proxy_url: std::env::var("HTTPS_PROXY")
+                .or_else(|_| std::env::var("HTTP_PROXY"))
+                .unwrap_or_default(),
+            github_mirror: std::env::var("PANEL_GH_PROXY").unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +209,7 @@ impl AppConfig {
                 enabled: false,
                 webhook_url: String::new(),
             },
+            update: UpdateConfig::default(),
         }
     }
 }
