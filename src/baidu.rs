@@ -1,6 +1,7 @@
 use md5::{Digest, Md5};
 use reqwest::multipart;
 use serde_json::Value;
+use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -11,6 +12,24 @@ use walkdir::WalkDir;
 use crate::config::{BaiduConfig, BaiduToken, DataStore, UploadFileResult};
 
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB 分片
+
+fn build_direct_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .user_agent("backup-panel")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn format_err_chain(e: &dyn Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -49,7 +68,7 @@ pub async fn exchange_code(
         cfg.redirect_uri.trim()
     };
 
-    let client = reqwest::Client::new();
+    let client = build_direct_client();
     let resp = client
         .post("https://openapi.baidu.com/oauth/2.0/token")
         .query(&[
@@ -62,7 +81,7 @@ pub async fn exchange_code(
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("请求百度授权接口失败: {e}"))?;
+        .map_err(|e| format!("请求百度授权接口失败: {}", format_err_chain(&e)))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -83,7 +102,7 @@ async fn refresh_token(
     store: &DataStore,
     refresh_tok: &str,
 ) -> Result<BaiduToken, String> {
-    let client = reqwest::Client::new();
+    let client = build_direct_client();
     let resp = client
         .post("https://openapi.baidu.com/oauth/2.0/token")
         .query(&[
@@ -95,7 +114,7 @@ async fn refresh_token(
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("刷新 Token 请求失败: {e}"))?;
+        .map_err(|e| format!("刷新 Token 请求失败: {}", format_err_chain(&e)))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -367,7 +386,7 @@ pub async fn upload_single_file(
         .await
         .map_err(|e| format!("扫描文件任务异常: {e}"))??;
 
-    let client = reqwest::Client::new();
+    let client = build_direct_client();
     let uploadid = precreate(
         &client,
         remote_path,

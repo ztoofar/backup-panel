@@ -108,7 +108,8 @@ impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             repo: default_update_repo(),
-            proxy_url: std::env::var("HTTPS_PROXY")
+            proxy_url: std::env::var("PANEL_UPDATE_PROXY")
+                .or_else(|_| std::env::var("HTTPS_PROXY"))
                 .or_else(|_| std::env::var("HTTP_PROXY"))
                 .unwrap_or_default(),
             github_mirror: std::env::var("PANEL_GH_PROXY").unwrap_or_default(),

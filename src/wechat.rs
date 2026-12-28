@@ -8,7 +8,10 @@ pub async fn send_wechat_notice(cfg: &WechatConfig, content: &str) {
         return;
     }
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let payload = json!({
         "msgtype": "text",
         "text": {
