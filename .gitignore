@@ -1,0 +1,18 @@
+# Rust 构建产物
+/target
+Cargo.lock
+
+# 运行时数据与敏感配置
+/data
+/backup_out
+*.log
+
+# 排除含明文凭据的原脚本
+backup_1.sh
+baidu.py
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

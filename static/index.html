@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>服务器备份与百度网盘管理面板</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .hidden { display: none !important; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 20px; }
+    .login-wrap {
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .login-card { width: 100%; max-width: 380px; }
+    h1, h2, h3 { margin-top: 0; }
+    h1 { font-size: 20px; margin-bottom: 0; }
+    h2 { font-size: 16px; margin-bottom: 14px; color: #f8fafc; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap;
+      padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .tabs {
+      display: flex; gap: 8px; flex-wrap: wrap; margin: 18px 0;
+    }
+    .tab-btn {
+      background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+      padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 14px;
+    }
+    .tab-btn.active {
+      background: var(--primary); color: #fff; border-color: var(--primary);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .stat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .stat-value { font-size: 18px; font-weight: 600; }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%; padding: 9px 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+      font-size: 14px; margin-bottom: 12px;
+    }
+    input[type="checkbox"] { transform: scale(1.15); margin-right: 6px; }
+    .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 15px; border-radius: 8px; border: 1px solid transparent;
+      cursor: pointer; font-size: 13px; font-weight: 500;
+      background: var(--primary); color: #fff;
+    }
+    .btn:hover { background: var(--primary-hover); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-secondary { background: #334155; color: var(--text); }
+    .btn-secondary:hover { background: #475569; }
+    .btn-success { background: #16a34a; }
+    .btn-success:hover { background: #15803d; }
+    .btn-danger { background: #dc2626; }
+    .btn-danger:hover { background: #b91c1c; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .btn-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 500; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    }
+    .b-ok { background: rgba(34,197,94,.16); color: #4ade80; }
+    .b-warn { background: rgba(245,158,11,.16); color: #fbbf24; }
+    .b-err { background: rgba(239,68,68,.16); color: #f87171; }
+    .b-info { background: rgba(59,130,246,.16); color: #60a5fa; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 999;
+      background: #0f172a; border: 1px solid var(--border); color: #fff;
+      padding: 12px 16px; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,.45);
+      max-width: 380px; font-size: 13px;
+    }
+    .preset-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .chip {
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    }
+    .chip:hover { color: #fff; border-color: var(--primary); }
+    details summary { cursor: pointer; color: #93c5fd; }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="loginView" class="login-wrap hidden">
+    <div class="card login-card">
+      <h2 style="margin-bottom: 6px;">服务器备份管理面板</h2>
+      <p class="muted" style="margin-top:0;margin-bottom:18px;">请使用管理员账号登录</p>
+      <form id="loginForm">
+        <label>用户名</label>
+        <input id="loginUser" type="text" value="admin" required />
+        <label>密码</label>
+        <input id="loginPass" type="password" required />
+        <button class="btn" style="width:100%;" type="submit">登录</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="appView" class="hidden">
+    <div class="topbar">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <h1>Rust 服务器备份 & 百度网盘面板</h1>
+        <span id="runBadge" class="badge b-info">空闲</span>
+      </div>
+      <div class="btn-group">
+        <span id="currentUser" class="muted"></span>
+        <button class="btn btn-secondary btn-sm" onclick="loadDashboard()">刷新</button>
+        <button class="btn btn-secondary btn-sm" onclick="logout()">退出登录</button>
+      </div>
+    </div>
+
+    <div class="container">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">总览与日志</button>
+        <button class="tab-btn" data-tab="tasks" onclick="switchTab('tasks')">备份任务</button>
+        <button class="tab-btn" data-tab="schedule" onclick="switchTab('schedule')">定时与通知</button>
+        <button class="tab-btn" data-tab="baidu" onclick="switchTab('baidu')">百度网盘 & 上传</button>
+        <button class="tab-btn" data-tab="security" onclick="switchTab('security')">安全设置</button>
+      </div>
+
+      <!-- Tab 1: 总览 -->
+      <section id="tab-overview">
+        <div class="grid">
+          <div class="stat-card">
+            <div class="stat-label">定时备份状态</div>
+            <div class="stat-value" id="statSchedule">-</div>
+            <div class="muted" id="statNextRun">下次执行：-</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">已启用任务数</div>
+            <div class="stat-value" id="statTasks">0</div>
+            <div class="muted" id="statBackupDir">备份目录：-</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">百度网盘授权</div>
+            <div class="stat-value" id="statBaidu">-</div>
+            <div class="muted" id="statBaiduExpire">-</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>快捷操作</h2>
+          <div class="btn-group">
+            <button class="btn btn-success" onclick="triggerBackup(true)">立即备份并上传网盘</button>
+            <button class="btn" onclick="triggerBackup(false)">仅执行本地/远程备份</button>
+            <button class="btn btn-secondary" onclick="triggerUploadDir()">仅上传备份目录到网盘</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>当前备份目录文件</h2>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>文件名</th><th>大小</th><th>最后修改时间</th></tr></thead>
+              <tbody id="backupFilesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>最近执行记录</h2>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>时间</th><th>触发方式</th><th>状态</th><th>摘要与详情</th></tr></thead>
+              <tbody id="historyBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 备份任务 -->
+      <section id="tab-tasks" class="hidden">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h2 style="margin:0;">已配置的备份任务</h2>
+            <button class="btn btn-sm" onclick="resetTaskForm()">+ 新增任务</button>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>状态</th><th>名称</th><th>类型</th><th>配置详情</th><th>操作</th></tr></thead>
+              <tbody id="tasksBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 id="taskFormTitle">新增备份任务</h2>
+          <form id="taskForm">
+            <input type="hidden" id="taskId" />
+            <div class="form-row">
+              <div>
+                <label>任务名称</label>
+                <input id="taskName" type="text" placeholder="例如：打包 docker-compose 目录" required />
+              </div>
+              <div>
+                <label>任务类型</label>
+                <select id="taskType" onchange="toggleTaskFields()">
+                  <option value="local_path">本地目录/文件（目录自动打包 .tar.gz）</option>
+                  <option value="remote_scp">远程服务器 SCP 拉取</option>
+                  <option value="shell_command">自定义命令输出（如 crontab -l）</option>
+                </select>
+              </div>
+              <div>
+                <label>保存文件名（位于备份目录内）</label>
+                <input id="taskOutput" type="text" placeholder="例如：docker-compose.tar.gz" required />
+              </div>
+            </div>
+
+            <div id="fieldsLocal">
+              <label>本地源目录或文件路径</label>
+              <input id="localSource" type="text" placeholder="例如：/docker-compose 或 /usr/local/etc/xray/config.json" />
+            </div>
+
+            <div id="fieldsScp" class="hidden">
+              <div class="form-row">
+                <div><label>远程主机 Host</label><input id="scpHost" type="text" placeholder="例如：hb.yskm.de" /></div>
+                <div><label>SSH 端口</label><input id="scpPort" type="number" value="22" /></div>
+                <div><label>SSH 用户名</label><input id="scpUser" type="text" value="root" /></div>
+              </div>
+              <div class="form-row">
+                <div><label>SSH 私钥路径（可选）</label><input id="scpKey" type="text" placeholder="例如：/root/.ssh/id_rsa" /></div>
+                <div><label>远程文件路径</label><input id="scpRemote" type="text" placeholder="例如：/etc/xray-panel/panel.db" /></div>
+              </div>
+            </div>
+
+            <div id="fieldsShell" class="hidden">
+              <label>Shell 命令（标准输出将保存到目标文件）</label>
+              <input id="shellCmd" type="text" placeholder="例如：crontab -l" />
+            </div>
+
+            <label style="display:flex;align-items:center;margin-bottom:14px;color:var(--text);">
+              <input id="taskEnabled" type="checkbox" checked /> 启用此任务
+            </label>
+
+            <div class="btn-group">
+              <button class="btn" type="submit">保存任务</button>
+              <button class="btn btn-secondary" type="button" onclick="resetTaskForm()">重置表单</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 3: 定时与通知 -->
+      <section id="tab-schedule" class="hidden">
+        <div class="card">
+          <h2>定时备份与目录设置</h2>
+          <form id="scheduleForm">
+            <label>本地备份输出目录</label>
+            <input id="cfgBackupDir" type="text" placeholder="/backup" required />
+
+            <label>Cron 定时表达式（支持 5 位：分 时 日 月 周）</label>
+            <input id="cfgCron" type="text" placeholder="0 3 * * *" required />
+            <div class="preset-chips">
+              <span class="chip" onclick="setCron('0 3 * * *')">每天 03:00</span>
+              <span class="chip" onclick="setCron('0 4 * * 0')">每周日 04:00</span>
+              <span class="chip" onclick="setCron('0 */6 * * *')">每 6 小时</span>
+              <span class="chip" onclick="setCron('30 2 1 * *')">每月 1 号 02:30</span>
+            </div>
+
+            <label style="display:flex;align-items:center;margin-bottom:10px;color:var(--text);">
+              <input id="cfgScheduleEnabled" type="checkbox" /> 启用自动定时备份
+            </label>
+            <label style="display:flex;align-items:center;margin-bottom:14px;color:var(--text);">
+              <input id="cfgAutoUpload" type="checkbox" /> 备份完成后自动上传到百度网盘
+            </label>
+            <button class="btn" type="submit">保存定时设置</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>企业微信机器人通知</h2>
+          <form id="wechatForm">
+            <label style="display:flex;align-items:center;margin-bottom:12px;color:var(--text);">
+              <input id="wechatEnabled" type="checkbox" /> 启用企业微信通知
+            </label>
+            <label>Webhook URL</label>
+            <input id="wechatUrl" type="text" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+            <div class="btn-group">
+              <button class="btn" type="submit">保存通知配置</button>
+              <button class="btn btn-secondary" type="button" onclick="testWechat()">发送测试消息</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 4: 百度网盘 & 上传 -->
+      <section id="tab-baidu" class="hidden">
+        <div class="card">
+          <h2>百度网盘应用配置与 OAuth 授权</h2>
+          <form id="baiduForm">
+            <div class="form-row">
+              <div><label>Client ID (AppKey)</label><input id="baiduClientId" type="text" /></div>
+              <div><label>Client Secret (SecretKey)</label><input id="baiduClientSecret" type="password" /></div>
+            </div>
+            <div class="form-row">
+              <div><label>Redirect URI（默认 oob）</label><input id="baiduRedirect" type="text" value="oob" /></div>
+              <div><label>网盘基础保存路径</label><input id="baiduBasePath" type="text" value="/apps/homebackup/" /></div>
+            </div>
+            <label style="display:flex;align-items:center;margin-bottom:14px;color:var(--text);">
+              <input id="baiduOverwrite" type="checkbox" checked /> 同名文件直接覆盖（取消勾选则自动重命名）
+            </label>
+            <div class="btn-group">
+              <button class="btn" type="submit">保存网盘配置</button>
+              <button class="btn btn-secondary" type="button" onclick="openBaiduAuth()">1. 获取百度授权链接</button>
+            </div>
+          </form>
+
+          <div id="authUrlBox" class="hidden" style="margin-top:14px;padding:12px;background:var(--panel-2);border-radius:8px;border:1px solid var(--border);">
+            <div class="muted" style="margin-bottom:6px;">请在浏览器打开以下链接并登录授权，复制页面返回的授权码 code：</div>
+            <a id="authUrlLink" href="#" target="_blank" class="mono" style="color:#60a5fa;"></a>
+          </div>
+
+          <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input id="baiduCode" type="text" placeholder="2. 粘贴百度返回的授权码 code" style="margin-bottom:0;flex:1;min-width:220px;" />
+            <button class="btn btn-success" onclick="submitBaiduCode()">提交授权码</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>直接上传文件到百度网盘</h2>
+          <div class="form-row">
+            <div style="border-right:1px solid var(--border);padding-right:14px;">
+              <h3 style="font-size:14px;">方式 A：从本机浏览器选择文件上传</h3>
+              <form id="browserUploadForm">
+                <label>选择文件（后端自动 4MB 分片上传）</label>
+                <input id="browserFile" type="file" style="margin-bottom:12px;color:var(--text);" required />
+                <label>网盘子目录（可选，相对基础路径）</label>
+                <input id="browserSubdir" type="text" placeholder="例如：manual/2026" />
+                <button class="btn btn-success" id="browserUploadBtn" type="submit">上传到百度网盘</button>
+              </form>
+            </div>
+            <div>
+              <h3 style="font-size:14px;">方式 B：上传服务器上的任意本地文件/目录</h3>
+              <form id="serverPathUploadForm">
+                <label>服务器本地文件或目录绝对路径</label>
+                <input id="serverLocalPath" type="text" placeholder="例如：/var/log/nginx 或 /backup/shell.tar.gz" required />
+                <label>网盘子目录（可选，相对基础路径）</label>
+                <input id="serverSubdir" type="text" placeholder="例如：logs" />
+                <button class="btn" id="serverUploadBtn" type="submit">立即上传</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: 安全设置 -->
+      <section id="tab-security" class="hidden">
+        <div class="card" style="max-width:460px;">
+          <h2>修改管理员密码</h2>
+          <form id="passwordForm">
+            <label>原密码</label>
+            <input id="oldPass" type="password" required />
+            <label>新密码（至少 6 位）</label>
+            <input id="newPass" type="password" minlength="6" required />
+            <button class="btn btn-danger" type="submit">更新密码</button>
+          </form>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    let currentData = null;
+    let pollTimer = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 3800);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && !url.includes('/api/auth/login')) {
+        showLogin();
+        throw new Error('请先登录');
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `请求失败 (${res.status})`);
+      }
+      return data;
+    }
+
+    function formatBytes(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+      if (bytes < 1073741824) return (bytes / 1048576).toFixed(2) + ' MB';
+      return (bytes / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function showLogin() {
+      document.getElementById('loginView').classList.remove('hidden');
+      document.getElementById('appView').classList.add('hidden');
+      if (pollTimer) clearInterval(pollTimer);
+    }
+
+    function showApp(username) {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+      document.getElementById('currentUser').textContent = '管理员: ' + (username || 'admin');
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      ['overview', 'tasks', 'schedule', 'baidu', 'security'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+      });
+    }
+
+    function toggleTaskFields() {
+      const type = document.getElementById('taskType').value;
+      document.getElementById('fieldsLocal').classList.toggle('hidden', type !== 'local_path');
+      document.getElementById('fieldsScp').classList.toggle('hidden', type !== 'remote_scp');
+      document.getElementById('fieldsShell').classList.toggle('hidden', type !== 'shell_command');
+    }
+
+    function setCron(expr) {
+      document.getElementById('cfgCron').value = expr;
+    }
+
+    async function loadDashboard() {
+      try {
+        const d = await api('/api/dashboard');
+        currentData = d;
+        renderDashboard(d);
+      } catch (e) {
+        if (e.message !== '请先登录') showToast(e.message);
+      }
+    }
+
+    function renderDashboard(d) {
+      const badge = document.getElementById('runBadge');
+      if (d.is_running) {
+        badge.textContent = '任务执行中...';
+        badge.className = 'badge b-warn';
+      } else {
+        badge.textContent = '空闲';
+        badge.className = 'badge b-ok';
+      }
+
+      document.getElementById('statSchedule').textContent = d.schedule.enabled ? `已启用 (${d.schedule.cron_expr})` : '未启用';
+      document.getElementById('statNextRun').textContent = '下次执行：' + (d.next_run || '未计划');
+
+      const enabledCount = d.tasks.filter(t => t.enabled).length;
+      document.getElementById('statTasks').textContent = `${enabledCount} / ${d.tasks.length}`;
+      document.getElementById('statBackupDir').textContent = '备份目录：' + d.backup_dir;
+
+      const bs = d.baidu_status;
+      document.getElementById('statBaidu').textContent = bs.authorized ? (bs.expired ? '已过期（将自动刷新）' : '已授权') : '未授权';
+      document.getElementById('statBaiduExpire').textContent = bs.authorized
+        ? `剩余约 ${Math.floor(bs.remaining_seconds / 86400)} 天 ${Math.floor((bs.remaining_seconds % 86400) / 3600)} 小时`
+        : '请前往【百度网盘】完成授权';
+
+      // 文件列表
+      const filesBody = document.getElementById('backupFilesBody');
+      if (!d.backup_files.length) {
+        filesBody.innerHTML = '<tr><td colspan="3" class="muted">目录为空或尚未生成备份文件</td></tr>';
+      } else {
+        filesBody.innerHTML = d.backup_files.map(f => `
+          <tr>
+            <td class="mono">${escapeHtml(f.name)}</td>
+            <td>${formatBytes(f.size)}</td>
+            <td class="muted">${escapeHtml(f.modified)}</td>
+          </tr>
+        `).join('');
+      }
+
+      // 执行历史
+      const histBody = document.getElementById('historyBody');
+      if (!d.history.length) {
+        histBody.innerHTML = '<tr><td colspan="4" class="muted">暂无执行记录</td></tr>';
+      } else {
+        histBody.innerHTML = d.history.map(r => {
+          const stClass = r.status === 'success' ? 'b-ok' : (r.status === 'running' ? 'b-info' : (r.status === 'partial_failed' ? 'b-warn' : 'b-err'));
+          const stText = { success: '成功', running: '运行中', partial_failed: '部分失败', failed: '失败' }[r.status] || r.status;
+          const trigText = { schedule: '定时', manual: '手动', upload_only: '仅上传' }[r.trigger] || r.trigger;
+          const detailsHtml = [
+            ...r.task_results.map(t => `<div>[${t.success ? '✓' : '×'}] ${escapeHtml(t.task_name)}: ${escapeHtml(t.message)} (${t.duration_ms}ms)</div>`),
+            ...r.upload_results.map(u => `<div>[网盘 ${u.success ? '✓' : '×'}] ${escapeHtml(u.remote_path)}: ${escapeHtml(u.message)}</div>`)
+          ].join('');
+          return `
+            <tr>
+              <td class="mono">${escapeHtml(r.started_at.replace('T', ' ').slice(0, 19))}</td>
+              <td>${trigText}</td>
+              <td><span class="badge ${stClass}">${stText}</span></td>
+              <td>
+                <div>${escapeHtml(r.summary)}</div>
+                ${detailsHtml ? `<details style="margin-top:4px;"><summary>查看明细</summary><div class="mono" style="margin-top:6px;">${detailsHtml}</div></details>` : ''}
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      // 任务列表
+      const tasksBody = document.getElementById('tasksBody');
+      if (!d.tasks.length) {
+        tasksBody.innerHTML = '<tr><td colspan="5" class="muted">暂无任务，请在下方新增</td></tr>';
+      } else {
+        tasksBody.innerHTML = d.tasks.map(t => {
+          let typeLabel = '', detail = '';
+          if (t.type === 'local_path') {
+            typeLabel = '本地路径';
+            detail = `${t.source_path} → ${t.output_name}`;
+          } else if (t.type === 'remote_scp') {
+            typeLabel = '远程 SCP';
+            detail = `${t.user}@${t.host}:${t.port} ${t.remote_path} → ${t.output_name}`;
+          } else {
+            typeLabel = '自定义命令';
+            detail = `${t.command} → ${t.output_name}`;
+          }
+          return `
+            <tr>
+              <td><span class="badge ${t.enabled ? 'b-ok' : 'b-warn'}">${t.enabled ? '启用' : '停用'}</span></td>
+              <td>${escapeHtml(t.name)}</td>
+              <td>${typeLabel}</td>
+              <td class="mono">${escapeHtml(detail)}</td>
+              <td class="btn-group">
+                <button class="btn btn-secondary btn-sm" onclick="editTask('${t.id}')">编辑</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteTask('${t.id}')">删除</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      // 回填设置表单（仅在未聚焦输入时避免覆盖用户正在打字）
+      if (document.activeElement.tagName !== 'INPUT') {
+        document.getElementById('cfgBackupDir').value = d.backup_dir || '';
+        document.getElementById('cfgCron').value = d.schedule.cron_expr || '';
+        document.getElementById('cfgScheduleEnabled').checked = !!d.schedule.enabled;
+        document.getElementById('cfgAutoUpload').checked = !!d.schedule.auto_upload_baidu;
+
+        document.getElementById('wechatEnabled').checked = !!d.wechat.enabled;
+        document.getElementById('wechatUrl').value = d.wechat.webhook_url || '';
+
+        document.getElementById('baiduClientId').value = d.baidu.client_id || '';
+        document.getElementById('baiduClientSecret').value = d.baidu.client_secret || '';
+        document.getElementById('baiduRedirect').value = d.baidu.redirect_uri || 'oob';
+        document.getElementById('baiduBasePath').value = d.baidu.remote_base_path || '/apps/homebackup/';
+        document.getElementById('baiduOverwrite').checked = !!d.baidu.overwrite;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, s => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[s]));
+    }
+
+    function resetTaskForm() {
+      document.getElementById('taskFormTitle').textContent = '新增备份任务';
+      document.getElementById('taskId').value = '';
+      document.getElementById('taskName').value = '';
+      document.getElementById('taskType').value = 'local_path';
+      document.getElementById('taskOutput').value = '';
+      document.getElementById('localSource').value = '';
+      document.getElementById('scpHost').value = '';
+      document.getElementById('scpPort').value = 22;
+      document.getElementById('scpUser').value = 'root';
+      document.getElementById('scpKey').value = '';
+      document.getElementById('scpRemote').value = '';
+      document.getElementById('shellCmd').value = '';
+      document.getElementById('taskEnabled').checked = true;
+      toggleTaskFields();
+    }
+
+    function editTask(id) {
+      const t = currentData?.tasks.find(x => x.id === id);
+      if (!t) return;
+      document.getElementById('taskFormTitle').textContent = '编辑备份任务';
+      document.getElementById('taskId').value = t.id;
+      document.getElementById('taskName').value = t.name;
+      document.getElementById('taskType').value = t.type;
+      document.getElementById('taskOutput').value = t.output_name || '';
+      document.getElementById('taskEnabled').checked = !!t.enabled;
+      if (t.type === 'local_path') {
+        document.getElementById('localSource').value = t.source_path || '';
+      } else if (t.type === 'remote_scp') {
+        document.getElementById('scpHost').value = t.host || '';
+        document.getElementById('scpPort').value = t.port || 22;
+        document.getElementById('scpUser').value = t.user || 'root';
+        document.getElementById('scpKey').value = t.ssh_key_path || '';
+        document.getElementById('scpRemote').value = t.remote_path || '';
+      } else {
+        document.getElementById('shellCmd').value = t.command || '';
+      }
+      toggleTaskFields();
+      document.getElementById('taskForm').scrollIntoView({ behavior: 'smooth' });
+    }
+
+    async function deleteTask(id) {
+      if (!confirm('确认删除该备份任务？')) return;
+      try {
+        await api('/api/tasks/' + id, { method: 'DELETE' });
+        showToast('任务已删除');
+        loadDashboard();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function triggerBackup(uploadBaidu) {
+      try {
+        await api('/api/run/backup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upload_baidu: uploadBaidu })
+        });
+        showToast('已启动备份任务，正在后台执行...');
+        loadDashboard();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function triggerUploadDir() {
+      try {
+        await api('/api/run/upload-backup-dir', { method: 'POST' });
+        showToast('已启动百度网盘上传任务...');
+        loadDashboard();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function testWechat() {
+      try {
+        const res = await api('/api/settings/wechat/test', { method: 'POST' });
+        showToast(res.message || '已发送测试消息');
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function openBaiduAuth() {
+      try {
+        const res = await api('/api/baidu/auth-url');
+        const box = document.getElementById('authUrlBox');
+        const link = document.getElementById('authUrlLink');
+        link.href = res.auth_url;
+        link.textContent = res.auth_url;
+        box.classList.remove('hidden');
+        window.open(res.auth_url, '_blank');
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function submitBaiduCode() {
+      const code = document.getElementById('baiduCode').value.trim();
+      if (!code) return showToast('请输入授权码 code');
+      try {
+        await api('/api/baidu/authorize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code })
+        });
+        document.getElementById('baiduCode').value = '';
+        showToast('百度网盘授权成功！');
+        loadDashboard();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function logout() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      showLogin();
+    }
+
+    // 表单事件绑定
+    document.getElementById('loginForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: document.getElementById('loginUser').value,
+            password: document.getElementById('loginPass').value
+          })
+        });
+        document.getElementById('loginPass').value = '';
+        initApp();
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById('taskForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const id = document.getElementById('taskId').value;
+      const type = document.getElementById('taskType').value;
+      const payload = {
+        name: document.getElementById('taskName').value,
+        enabled: document.getElementById('taskEnabled').checked,
+        type,
+        output_name: document.getElementById('taskOutput').value
+      };
+      if (type === 'local_path') {
+        payload.source_path = document.getElementById('localSource').value;
+      } else if (type === 'remote_scp') {
+        payload.host = document.getElementById('scpHost').value;
+        payload.port = Number(document.getElementById('scpPort').value) || 22;
+        payload.user = document.getElementById('scpUser').value || 'root';
+        payload.ssh_key_path = document.getElementById('scpKey').value;
+        payload.remote_path = document.getElementById('scpRemote').value;
+      } else {
+        payload.command = document.getElementById('shellCmd').value;
+      }
+
+      try {
+        if (id) {
+          await api('/api/tasks/' + id, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          showToast('任务已更新');
+        } else {
+          await api('/api/tasks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          showToast('任务已新增');
+        }
+        resetTaskForm();
+        loadDashboard();
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById('scheduleForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        const res = await api('/api/settings/schedule', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            backup_dir: document.getElementById('cfgBackupDir').value,
+            cron_expr: document.getElementById('cfgCron').value,
+            enabled: document.getElementById('cfgScheduleEnabled').checked,
+            auto_upload_baidu: document.getElementById('cfgAutoUpload').checked
+          })
+        });
+        showToast('定时设置已保存' + (res.next_run ? `，下次执行：${res.next_run}` : ''));
+        loadDashboard();
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById('wechatForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('/api/settings/wechat', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: document.getElementById('wechatEnabled').checked,
+            webhook_url: document.getElementById('wechatUrl').value
+          })
+        });
+        showToast('企业微信配置已保存');
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById('baiduForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('/api/settings/baidu', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: document.getElementById('baiduClientId').value,
+            client_secret: document.getElementById('baiduClientSecret').value,
+            redirect_uri: document.getElementById('baiduRedirect').value,
+            remote_base_path: document.getElementById('baiduBasePath').value,
+            overwrite: document.getElementById('baiduOverwrite').checked
+          })
+        });
+        showToast('百度网盘配置已保存');
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById('browserUploadForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const fileInput = document.getElementById('browserFile');
+      if (!fileInput.files.length) return showToast('请先选择文件');
+      const btn = document.getElementById('browserUploadBtn');
+      btn.disabled = true; btn.textContent = '上传中...';
+      try {
+        const fd = new FormData();
+        fd.append('remote_subdir', document.getElementById('browserSubdir').value);
+        fd.append('file', fileInput.files[0]);
+        const res = await api('/api/baidu/upload-file', { method: 'POST', body: fd });
+        showToast(res.message || '上传成功');
+        fileInput.value = '';
+      } catch (err) { showToast(err.message); }
+      finally { btn.disabled = false; btn.textContent = '上传到百度网盘'; }
+    });
+
+    document.getElementById('serverPathUploadForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const btn = document.getElementById('serverUploadBtn');
+      btn.disabled = true; btn.textContent = '上传中...';
+      try {
+        const res = await api('/api/baidu/upload-local-path', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            local_path: document.getElementById('serverLocalPath').value,
+            remote_subdir: document.getElementById('serverSubdir').value
+          })
+        });
+        showToast(res.message || '上传完成');
+      } catch (err) { showToast(err.message); }
+      finally { btn.disabled = false; btn.textContent = '立即上传'; }
+    });
+
+    document.getElementById('passwordForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        const res = await api('/api/auth/password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            old_password: document.getElementById('oldPass').value,
+            new_password: document.getElementById('newPass').value
+          })
+        });
+        showToast(res.message || '密码已修改');
+        document.getElementById('oldPass').value = '';
+        document.getElementById('newPass').value = '';
+        showLogin();
+      } catch (err) { showToast(err.message); }
+    });
+
+    async function initApp() {
+      try {
+        const me = await api('/api/auth/me');
+        if (me.authenticated) {
+          showApp(me.username);
+          await loadDashboard();
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(() => {
+            if (currentData?.is_running) loadDashboard();
+          }, 3000);
+        } else {
+          showLogin();
+        }
+      } catch {
+        showLogin();
+      }
+    }
+
+    initApp();
+  </script>
+</body>
+</html>

@@ -1,0 +1,623 @@
+use axum::{
+    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use chrono::{DateTime, Local};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
+use crate::backup;
+use crate::baidu;
+use crate::config::{BackupTask, BackupTaskKind, BaiduConfig, WechatConfig};
+use crate::scheduler;
+use crate::state::AppState;
+use crate::wechat;
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(index_page))
+        // 鉴权
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/password", post(auth_change_password))
+        // 总览与配置
+        .route("/api/dashboard", get(get_dashboard))
+        .route("/api/tasks", post(create_task))
+        .route("/api/tasks/{id}", put(update_task))
+        .route("/api/tasks/{id}", delete(delete_task))
+        .route("/api/settings/schedule", put(update_schedule))
+        .route("/api/settings/wechat", put(update_wechat))
+        .route("/api/settings/wechat/test", post(test_wechat))
+        .route("/api/settings/baidu", put(update_baidu))
+        // 百度网盘授权与上传
+        .route("/api/baidu/auth-url", get(get_baidu_auth_url))
+        .route("/api/baidu/authorize", post(authorize_baidu))
+        .route("/api/baidu/upload-local-path", post(upload_local_path))
+        .route(
+            "/api/baidu/upload-file",
+            post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)), // 允许最大 1GB 网页直传
+        )
+        // 手动触发与历史
+        .route("/api/run/backup", post(trigger_backup))
+        .route("/api/run/upload-backup-dir", post(trigger_upload_dir))
+        .route("/api/history", get(get_history))
+        .with_state(state)
+}
+
+async fn index_page() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn ensure_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+    if let Some(token) = extract_session_token(cookie) {
+        if state.sessions.validate(&token).await {
+            return Ok(());
+        }
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "未登录或会话已过期" })),
+    ))
+}
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "error": msg.into() })))
+}
+
+async fn auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
+    let authed = ensure_auth(&state, &headers).await.is_ok();
+    let username = if authed {
+        Some(state.config.read().await.auth.username.clone())
+    } else {
+        None
+    };
+    Json(json!({
+        "authenticated": authed,
+        "username": username
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let cfg = state.config.read().await;
+    let ok = req.username.trim() == cfg.auth.username
+        && verify_password(&cfg.auth.password_salt, &req.password, &cfg.auth.password_hash);
+    drop(cfg);
+
+    if !ok {
+        return err_resp(StatusCode::UNAUTHORIZED, "用户名或密码错误").into_response();
+    }
+
+    let token = state.sessions.create_session().await;
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800"
+    );
+
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = extract_session_token(
+        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+    ) {
+        state.sessions.remove(&token).await;
+    }
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    old_password: String,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    if req.new_password.len() < 6 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "新密码长度不能少于 6 位"));
+    }
+
+    let mut cfg = state.config.write().await;
+    if !verify_password(
+        &cfg.auth.password_salt,
+        &req.old_password,
+        &cfg.auth.password_hash,
+    ) {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "原密码不正确"));
+    }
+
+    let new_salt = Uuid::new_v4().to_string();
+    cfg.auth.password_hash = hash_password(&new_salt, &req.new_password);
+    cfg.auth.password_salt = new_salt;
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(cfg);
+
+    state.sessions.clear_all().await;
+    Ok(Json(json!({ "ok": true, "message": "密码已修改，请重新登录" })))
+}
+
+fn list_backup_files(dir: &str) -> Vec<Value> {
+    let path = PathBuf::from(dir);
+    let Ok(entries) = std::fs::read_dir(&path) else {
+        return Vec::new();
+    };
+
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|t| {
+                let dt: DateTime<Local> = t.into();
+                dt.format("%Y-%m-%d %H:%M:%S").to_string()
+            })
+            .unwrap_or_default();
+
+        files.push(json!({
+            "name": entry.file_name().to_string_lossy().to_string(),
+            "size": meta.len(),
+            "modified": modified
+        }));
+    }
+    files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    files
+}
+
+async fn get_dashboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let cfg = state.config.read().await.clone();
+    let history = state.history.read().await.clone();
+    let next_run = if cfg.schedule.enabled {
+        scheduler::next_run_time(&cfg.schedule.cron_expr)
+            .ok()
+            .flatten()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+    } else {
+        None
+    };
+
+    let files = list_backup_files(&cfg.server.backup_dir);
+    let baidu_status = baidu::token_status(&state.store);
+
+    Ok(Json(json!({
+        "is_running": state.is_running.load(Ordering::SeqCst),
+        "next_run": next_run,
+        "backup_dir": cfg.server.backup_dir,
+        "schedule": cfg.schedule,
+        "tasks": cfg.tasks,
+        "baidu": cfg.baidu,
+        "baidu_status": baidu_status,
+        "wechat": cfg.wechat,
+        "backup_files": files,
+        "history": history
+    })))
+}
+
+#[derive(Deserialize)]
+struct TaskPayload {
+    name: String,
+    enabled: bool,
+    #[serde(flatten)]
+    kind: BackupTaskKind,
+}
+
+async fn create_task(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<TaskPayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    if payload.name.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "任务名称不能为空"));
+    }
+
+    let task = BackupTask {
+        id: Uuid::new_v4().to_string(),
+        name: payload.name.trim().to_string(),
+        enabled: payload.enabled,
+        kind: payload.kind,
+    };
+
+    let mut cfg = state.config.write().await;
+    cfg.tasks.push(task.clone());
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({ "ok": true, "task": task })))
+}
+
+async fn update_task(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<TaskPayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let mut cfg = state.config.write().await;
+    let Some(existing) = cfg.tasks.iter_mut().find(|t| t.id == id) else {
+        return Err(err_resp(StatusCode::NOT_FOUND, "未找到该任务"));
+    };
+
+    existing.name = payload.name.trim().to_string();
+    existing.enabled = payload.enabled;
+    existing.kind = payload.kind;
+    let updated = existing.clone();
+
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({ "ok": true, "task": updated })))
+}
+
+async fn delete_task(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let mut cfg = state.config.write().await;
+    let before = cfg.tasks.len();
+    cfg.tasks.retain(|t| t.id != id);
+    if cfg.tasks.len() == before {
+        return Err(err_resp(StatusCode::NOT_FOUND, "未找到该任务"));
+    }
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UpdateScheduleReq {
+    backup_dir: String,
+    enabled: bool,
+    cron_expr: String,
+    auto_upload_baidu: bool,
+}
+
+async fn update_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateScheduleReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    if req.backup_dir.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "备份目录不能为空"));
+    }
+
+    // 校验 Cron 表达式
+    let next_run = scheduler::next_run_time(&req.cron_expr)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+
+    let mut cfg = state.config.write().await;
+    cfg.server.backup_dir = req.backup_dir.trim().to_string();
+    cfg.schedule.enabled = req.enabled;
+    cfg.schedule.cron_expr = req.cron_expr.trim().to_string();
+    cfg.schedule.auto_upload_baidu = req.auto_upload_baidu;
+
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "next_run": if req.enabled { next_run } else { None }
+    })))
+}
+
+async fn update_wechat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WechatConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let mut cfg = state.config.write().await;
+    cfg.wechat = req;
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn test_wechat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let wechat_cfg = state.config.read().await.wechat.clone();
+    if wechat_cfg.webhook_url.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "请先填写并保存 Webhook URL"));
+    }
+    let test_cfg = WechatConfig {
+        enabled: true,
+        webhook_url: wechat_cfg.webhook_url,
+    };
+    wechat::send_wechat_notice(
+        &test_cfg,
+        &format!(
+            "【备份面板测试通知】\n连接成功！\n发送时间: {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S")
+        ),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true, "message": "测试消息已发送，请检查企业微信群" })))
+}
+
+async fn update_baidu(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BaiduConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let mut cfg = state.config.write().await;
+    cfg.baidu = req;
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_baidu_auth_url(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    let url = baidu::build_auth_url(&baidu_cfg).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "auth_url": url })))
+}
+
+#[derive(Deserialize)]
+struct AuthorizeBaiduReq {
+    code: String,
+}
+
+async fn authorize_baidu(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AuthorizeBaiduReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    if req.code.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "授权码 code 不能为空"));
+    }
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    baidu::exchange_code(&baidu_cfg, &state.store, &req.code)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "status": baidu::token_status(&state.store)
+    })))
+}
+
+#[derive(Deserialize)]
+struct UploadLocalPathReq {
+    local_path: String,
+    remote_subdir: Option<String>,
+}
+
+async fn upload_local_path(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UploadLocalPathReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let local_path = PathBuf::from(req.local_path.trim());
+    if !local_path.exists() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "服务器本地路径不存在"));
+    }
+
+    let mut baidu_cfg = state.config.read().await.baidu.clone();
+    if let Some(sub) = req.remote_subdir.as_deref() {
+        let sub = sub.trim();
+        if !sub.is_empty() {
+            baidu_cfg.remote_base_path =
+                baidu::normalize_remote_path(&baidu_cfg.remote_base_path, sub);
+        }
+    }
+
+    if local_path.is_file() {
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "uploaded_file".into());
+        let remote_path = baidu::normalize_remote_path(&baidu_cfg.remote_base_path, &file_name);
+        baidu::upload_single_file(&local_path, &remote_path, &baidu_cfg, &state.store)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+        Ok(Json(json!({
+            "ok": true,
+            "message": format!("文件已上传至 {remote_path}")
+        })))
+    } else {
+        let results = baidu::upload_directory(&local_path, &baidu_cfg, &state.store)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+        let ok = results.iter().filter(|r| r.success).count();
+        let total = results.len();
+        Ok(Json(json!({
+            "ok": ok == total,
+            "message": format!("目录上传完成：{ok}/{total} 成功"),
+            "results": results
+        })))
+    }
+}
+
+async fn upload_browser_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+
+    let mut remote_subdir = String::new();
+    let mut temp_file_path: Option<PathBuf> = None;
+    let mut original_name = String::new();
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("解析上传表单失败: {e}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "remote_subdir" {
+            remote_subdir = field.text().await.unwrap_or_default();
+        } else if field_name == "file" {
+            original_name = field
+                .file_name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("upload_{}.bin", Uuid::new_v4()));
+
+            let tmp_dir = state.store.data_dir.join("tmp_uploads");
+            let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+            let tmp_path = tmp_dir.join(format!("{}_{}", Uuid::new_v4(), original_name.replace(['/', '\\'], "_")));
+
+            let mut file = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("创建临时文件失败: {e}")))?;
+
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("读取上传流失败: {e}")))?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("写入临时文件失败: {e}")))?;
+            }
+            file.flush().await.ok();
+            temp_file_path = Some(tmp_path);
+        }
+    }
+
+    let Some(tmp_path) = temp_file_path else {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "未收到上传文件"));
+    };
+
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    let base = if remote_subdir.trim().is_empty() {
+        baidu_cfg.remote_base_path.clone()
+    } else {
+        baidu::normalize_remote_path(&baidu_cfg.remote_base_path, remote_subdir.trim())
+    };
+    let remote_path = baidu::normalize_remote_path(&base, &original_name);
+
+    let upload_res = baidu::upload_single_file(&tmp_path, &remote_path, &baidu_cfg, &state.store).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+
+    match upload_res {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "remote_path": remote_path,
+            "message": format!("已上传至百度网盘: {remote_path}")
+        }))),
+        Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TriggerBackupReq {
+    upload_baidu: Option<bool>,
+}
+
+async fn trigger_backup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Option<Json<TriggerBackupReq>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let upload_opt = payload.and_then(|p| p.0.upload_baidu);
+    let run_id = backup::run_backup_job(state, "manual", upload_opt)
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "ok": true, "run_id": run_id })))
+}
+
+async fn trigger_upload_dir(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let run_id = backup::run_upload_only_job(state)
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "ok": true, "run_id": run_id })))
+}
+
+async fn get_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let history = state.history.read().await.clone();
+    Ok(Json(json!({ "history": history })))
+}
