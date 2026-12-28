@@ -23,7 +23,10 @@ import {
   SaveOutlined,
 } from '@ant-design/icons';
 import { apiRequest, formatBytes } from '../api/client';
+import { md5Bytes } from '../utils/md5';
 import type { DashboardData, UploadProgress } from '../types';
+
+const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB 分片
 
 interface Props {
   data: DashboardData;
@@ -44,13 +47,14 @@ export default function BaiduPage({ data, onRefresh }: Props) {
   const [authCode, setAuthCode] = useState('');
   const [submittingCode, setSubmittingCode] = useState(false);
 
-  // 方式 A：浏览器上传双阶段进度（浏览器->服务器 + 服务器->百度网盘）
+  // 方式 A：浏览器本地 4MB 切片直传百度网盘（不落盘服务器）
   const [browserSubdir, setBrowserSubdir] = useState('');
   const [uploadingBrowser, setUploadingBrowser] = useState(false);
-  const [browserStage1Pct, setBrowserStage1Pct] = useState(0);
-  const [browserStage1Text, setBrowserStage1Text] = useState('');
-  const [browserCloudProgress, setBrowserCloudProgress] = useState<UploadProgress | null>(null);
-  const browserPollRef = useRef<number | null>(null);
+  const [directProgress, setDirectProgress] = useState<{
+    percent: number;
+    status: 'active' | 'success' | 'exception';
+    text: string;
+  } | null>(null);
 
   // 方式 B：服务器本地路径上传进度
   const [serverLocalPath, setServerLocalPath] = useState('');
@@ -65,7 +69,6 @@ export default function BaiduPage({ data, onRefresh }: Props) {
 
   useEffect(() => {
     return () => {
-      if (browserPollRef.current) window.clearInterval(browserPollRef.current);
       if (serverPollRef.current) window.clearInterval(serverPollRef.current);
     };
   }, []);
@@ -120,98 +123,129 @@ export default function BaiduPage({ data, onRefresh }: Props) {
     }
   };
 
-  const uploadViaXhr = (file: File, subdir: string) => {
-    return new Promise<{ message?: string }>((resolve, reject) => {
-      const uploadId = genUploadId();
-      setBrowserStage1Pct(0);
-      setBrowserStage1Text(`正在上传至面板服务器：0% (0 / ${formatBytes(file.size)})`);
-      setBrowserCloudProgress(null);
-
-      // 开始轮询服务端到百度网盘的分片上传进度
-      if (browserPollRef.current) window.clearInterval(browserPollRef.current);
-      browserPollRef.current = window.setInterval(async () => {
-        try {
-          const r = await apiRequest<{ progress: UploadProgress | null }>(
-            `/api/baidu/upload-progress/${uploadId}`,
-          );
-          if (r.progress) {
-            setBrowserCloudProgress(r.progress);
-          }
-        } catch {
-          // 忽略轮询瞬时错误
-        }
-      }, 600);
-
+  const uploadPartXhr = (
+    remotePath: string,
+    uploadid: string,
+    partseq: number,
+    chunk: Blob,
+    onChunkProgress: (loaded: number) => void,
+  ) => {
+    return new Promise<void>((resolve, reject) => {
+      const qs = new URLSearchParams({
+        remote_path: remotePath,
+        uploadid,
+        partseq: String(partseq),
+      });
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/baidu/upload-file?upload_id=${encodeURIComponent(uploadId)}`);
+      xhr.open('POST', `/api/baidu/direct/part?${qs}`);
       xhr.withCredentials = true;
-
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-          setBrowserStage1Pct(pct);
-          setBrowserStage1Text(
-            pct < 100
-              ? `1/2 上传至面板服务器：${pct}% (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`
-              : `1/2 已传至面板服务器 (${formatBytes(ev.total)})，正在分片上传到百度网盘...`,
-          );
-        }
+        if (ev.lengthComputable) onChunkProgress(ev.loaded);
       };
-
       xhr.onload = () => {
-        if (browserPollRef.current) {
-          window.clearInterval(browserPollRef.current);
-          browserPollRef.current = null;
-        }
-        let body: { message?: string; error?: string } = {};
-        try {
-          body = JSON.parse(xhr.responseText);
-        } catch {
-          // ignore
-        }
         if (xhr.status >= 200 && xhr.status < 300) {
-          setBrowserStage1Pct(100);
-          setBrowserCloudProgress((prev) =>
-            prev
-              ? { ...prev, phase: 'done', percent: 100, message: body.message || '上传成功' }
-              : {
-                  id: uploadId,
-                  file_name: file.name,
-                  remote_path: '',
-                  phase: 'done',
-                  current_file_index: 1,
-                  total_files: 1,
-                  uploaded_parts: 1,
-                  total_parts: 1,
-                  uploaded_bytes: file.size,
-                  total_bytes: file.size,
-                  percent: 100,
-                  message: body.message || '上传成功',
-                },
-          );
-          resolve(body);
+          resolve();
         } else {
-          const errMsg = body.error || `上传失败 (${xhr.status})`;
-          setBrowserCloudProgress((prev) =>
-            prev ? { ...prev, phase: 'error', message: errMsg } : null,
-          );
-          reject(new Error(errMsg));
+          let err = `分片 ${partseq + 1} 上传失败 (${xhr.status})`;
+          try {
+            const body = JSON.parse(xhr.responseText);
+            if (body.error) err = body.error;
+          } catch {
+            // ignore
+          }
+          reject(new Error(err));
         }
       };
-
-      xhr.onerror = () => {
-        if (browserPollRef.current) {
-          window.clearInterval(browserPollRef.current);
-          browserPollRef.current = null;
-        }
-        reject(new Error('网络错误，上传中断'));
-      };
-
-      const fd = new FormData();
-      fd.append('remote_subdir', subdir);
-      fd.append('file', file);
-      xhr.send(fd);
+      xhr.onerror = () => reject(new Error(`分片 ${partseq + 1} 网络中断`));
+      xhr.send(chunk);
     });
+  };
+
+  const uploadDirectToBaidu = async (file: File, subdir: string) => {
+    const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const blockList: string[] = [];
+
+    // 1. 浏览器本地流式切 4MB 计算每片 MD5（不占用服务器磁盘）
+    for (let i = 0; i < totalParts; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const slice = file.slice(start, end);
+      const buf = await slice.arrayBuffer();
+      blockList.push(md5Bytes(new Uint8Array(buf)));
+      const pct = Math.min(10, Math.round(((i + 1) / totalParts) * 10));
+      setDirectProgress({
+        percent: pct,
+        status: 'active',
+        text: `正在本地校验分片 MD5 (${i + 1}/${totalParts})...`,
+      });
+    }
+
+    // 2. 预创建文件
+    setDirectProgress({ percent: 12, status: 'active', text: '正在向百度网盘预创建文件...' });
+    const pre = await apiRequest<{ uploadid: string; remote_path: string }>(
+      '/api/baidu/direct/precreate',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_name: file.name,
+          remote_subdir: subdir.trim() || undefined,
+          size: file.size,
+          block_list: blockList,
+        }),
+      },
+    );
+
+    // 3. 逐片 4MB 内存直转百度网盘
+    let uploadedBefore = 0;
+    for (let i = 0; i < totalParts; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const chunk = file.slice(start, end);
+      const chunkSize = end - start;
+
+      await uploadPartXhr(pre.remote_path, pre.uploadid, i, chunk, (loaded) => {
+        const currentTotal = Math.min(file.size, uploadedBefore + loaded);
+        const pct =
+          file.size > 0
+            ? Math.min(96, 12 + Math.round((currentTotal / file.size) * 84))
+            : 95;
+        setDirectProgress({
+          percent: pct,
+          status: 'active',
+          text: `正在直传百度网盘：分片 ${i + 1}/${totalParts} (${formatBytes(currentTotal)} / ${formatBytes(file.size)})`,
+        });
+      });
+
+      uploadedBefore += chunkSize;
+      const pct = Math.min(96, 12 + Math.round(((i + 1) / totalParts) * 84));
+      setDirectProgress({
+        percent: pct,
+        status: 'active',
+        text: `已完成分片 ${i + 1}/${totalParts} (${formatBytes(uploadedBefore)} / ${formatBytes(file.size)})`,
+      });
+    }
+
+    // 4. 合并文件
+    setDirectProgress({ percent: 98, status: 'active', text: '正在百度网盘合并文件...' });
+    const res = await apiRequest<{ message?: string }>('/api/baidu/direct/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remote_path: pre.remote_path,
+        size: file.size,
+        uploadid: pre.uploadid,
+        block_list: blockList,
+      }),
+    });
+
+    setDirectProgress({
+      percent: 100,
+      status: 'success',
+      text: res.message || `上传成功：${pre.remote_path}`,
+    });
+    return res;
   };
 
   const handleServerPathUpload = async () => {
@@ -373,11 +407,12 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                 customRequest={async ({ file, onSuccess, onError }) => {
                   setUploadingBrowser(true);
                   try {
-                    const res = await uploadViaXhr(file as File, browserSubdir);
+                    const res = await uploadDirectToBaidu(file as File, browserSubdir);
                     message.success(res.message || '上传成功');
                     onSuccess?.(res);
                   } catch (e) {
                     const err = e instanceof Error ? e : new Error('上传失败');
+                    setDirectProgress({ percent: 0, status: 'exception', text: err.message });
                     message.error(err.message);
                     onError?.(err);
                   } finally {
@@ -389,42 +424,20 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                   <InboxOutlined />
                 </p>
                 <p className="ant-upload-text">
-                  {uploadingBrowser ? '正在上传中，请勿关闭页面...' : '点击或拖拽文件到此区域上传'}
+                  {uploadingBrowser ? '正在直传百度网盘，请勿关闭页面...' : '点击或拖拽文件到此区域直传网盘'}
                 </p>
-                <p className="ant-upload-hint">支持实时显示传输进度与 4MB 分片上传进度</p>
+                <p className="ant-upload-hint">浏览器本地 4MB 切片直传，不占用服务器磁盘空间</p>
               </Upload.Dragger>
 
-              {(uploadingBrowser || browserStage1Text) && (
+              {directProgress && (
                 <div style={{ paddingTop: 4 }}>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {browserStage1Text}
-                  </Typography.Text>
-                  <Progress
-                    percent={browserStage1Pct}
-                    size="small"
-                    status={browserStage1Pct < 100 && uploadingBrowser ? 'active' : 'normal'}
-                  />
-                </div>
-              )}
-
-              {browserCloudProgress && browserCloudProgress.phase !== 'receiving' && (
-                <div>
                   <Typography.Text style={{ fontSize: 12 }}>
-                    2/2 百度网盘分片上传：{browserCloudProgress.message}
-                    {browserCloudProgress.total_bytes > 0
-                      ? ` (${formatBytes(browserCloudProgress.uploaded_bytes)} / ${formatBytes(browserCloudProgress.total_bytes)})`
-                      : ''}
+                    {directProgress.text}
                   </Typography.Text>
                   <Progress
-                    percent={browserCloudProgress.percent}
+                    percent={directProgress.percent}
                     size="small"
-                    status={
-                      browserCloudProgress.phase === 'error'
-                        ? 'exception'
-                        : browserCloudProgress.phase === 'done'
-                          ? 'success'
-                          : 'active'
-                    }
+                    status={directProgress.status}
                   />
                 </div>
               )}

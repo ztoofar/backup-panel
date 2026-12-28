@@ -665,6 +665,72 @@ pub async fn upload_directory(
     Ok(results)
 }
 
+/// 浏览器直传模式 Step 1：预创建文件（不落盘服务器）
+pub async fn direct_precreate(
+    remote_path: &str,
+    size: u64,
+    block_list: &[String],
+    cfg: &BaiduConfig,
+    store: &DataStore,
+) -> Result<String, String> {
+    let token = get_valid_token(cfg, store).await?;
+    let client = build_direct_client();
+    precreate(
+        &client,
+        remote_path,
+        size,
+        block_list,
+        &token.access_token,
+        cfg.overwrite,
+    )
+    .await
+}
+
+/// 浏览器直传模式 Step 2：内存直接转发单个 4MB 分片到百度网盘（不写服务器磁盘）
+pub async fn direct_upload_part(
+    remote_path: &str,
+    uploadid: &str,
+    partseq: usize,
+    chunk: Vec<u8>,
+    cfg: &BaiduConfig,
+    store: &DataStore,
+) -> Result<(), String> {
+    let token = get_valid_token(cfg, store).await?;
+    let client = build_direct_client();
+    upload_part(
+        &client,
+        remote_path,
+        uploadid,
+        partseq,
+        chunk,
+        &token.access_token,
+    )
+    .await
+}
+
+/// 浏览器直传模式 Step 3：合并分片文件
+pub async fn direct_create_file(
+    remote_path: &str,
+    size: u64,
+    uploadid: &str,
+    block_list: &[String],
+    cfg: &BaiduConfig,
+    store: &DataStore,
+) -> Result<(), String> {
+    let token = get_valid_token(cfg, store).await?;
+    let client = build_direct_client();
+    create_file(
+        &client,
+        remote_path,
+        size,
+        uploadid,
+        block_list,
+        &token.access_token,
+        cfg.overwrite,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

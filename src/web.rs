@@ -1,4 +1,5 @@
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -50,9 +51,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/baidu/authorize", post(authorize_baidu))
         .route("/api/baidu/upload-local-path", post(upload_local_path))
         .route("/api/baidu/upload-progress/{id}", get(get_upload_progress))
+        // 浏览器直传百度网盘（不落盘服务器，4MB 分片内存直转）
+        .route("/api/baidu/direct/precreate", post(direct_precreate_handler))
+        .route(
+            "/api/baidu/direct/part",
+            post(direct_upload_part_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/baidu/direct/create", post(direct_create_handler))
         .route(
             "/api/baidu/upload-file",
-            post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)), // 允许最大 1GB 网页直传
+            post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)), // 兼容旧版单请求直传
         )
         // 手动触发与历史
         .route("/api/run/backup", post(trigger_backup))
@@ -652,6 +660,112 @@ async fn upload_local_path(
             "results": results
         })))
     }
+}
+
+#[derive(Deserialize)]
+struct DirectPrecreateReq {
+    file_name: String,
+    remote_subdir: Option<String>,
+    size: u64,
+    block_list: Vec<String>,
+}
+
+async fn direct_precreate_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DirectPrecreateReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let clean_name = req.file_name.trim().replace(['/', '\\'], "_");
+    if clean_name.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "文件名不能为空"));
+    }
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    let base = match req.remote_subdir.as_deref().map(str::trim) {
+        Some(sub) if !sub.is_empty() => {
+            baidu::normalize_remote_path(&baidu_cfg.remote_base_path, sub)
+        }
+        _ => baidu_cfg.remote_base_path.clone(),
+    };
+    let remote_path = baidu::normalize_remote_path(&base, &clean_name);
+
+    let uploadid = baidu::direct_precreate(
+        &remote_path,
+        req.size,
+        &req.block_list,
+        &baidu_cfg,
+        &state.store,
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "uploadid": uploadid,
+        "remote_path": remote_path
+    })))
+}
+
+#[derive(Deserialize)]
+struct DirectPartQuery {
+    remote_path: String,
+    uploadid: String,
+    partseq: usize,
+}
+
+async fn direct_upload_part_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DirectPartQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    baidu::direct_upload_part(
+        &q.remote_path,
+        &q.uploadid,
+        q.partseq,
+        body.to_vec(),
+        &baidu_cfg,
+        &state.store,
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+
+    Ok(Json(json!({ "ok": true, "partseq": q.partseq })))
+}
+
+#[derive(Deserialize)]
+struct DirectCreateReq {
+    remote_path: String,
+    size: u64,
+    uploadid: String,
+    block_list: Vec<String>,
+}
+
+async fn direct_create_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DirectCreateReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    baidu::direct_create_file(
+        &req.remote_path,
+        req.size,
+        &req.uploadid,
+        &req.block_list,
+        &baidu_cfg,
+        &state.store,
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "remote_path": req.remote_path,
+        "message": format!("已直接上传至百度网盘（未占用服务器磁盘）: {}", req.remote_path)
+    })))
 }
 
 #[derive(Deserialize)]
