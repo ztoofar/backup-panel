@@ -3,15 +3,11 @@ use tracing::{error, info};
 
 use crate::config::WechatConfig;
 
-pub async fn send_wechat_notice(cfg: &WechatConfig, content: &str) {
+pub async fn send_wechat_notice(client: &reqwest::Client, cfg: &WechatConfig, content: &str) {
     if !cfg.enabled || cfg.webhook_url.trim().is_empty() {
         return;
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
     let payload = json!({
         "msgtype": "text",
         "text": {

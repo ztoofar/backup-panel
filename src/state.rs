@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::auth::SessionStore;
+use crate::auth::{LoginRateLimiter, SessionStore};
 use crate::config::{AppConfig, DataStore, RunRecord};
 use crate::logger::LogManager;
 
@@ -30,10 +30,15 @@ pub struct AppState {
     pub config: RwLock<AppConfig>,
     pub history: RwLock<Vec<RunRecord>>,
     pub sessions: SessionStore,
+    pub login_limiter: LoginRateLimiter,
     pub is_running: AtomicBool,
     pub logger: LogManager,
     pub upload_progress: RwLock<HashMap<String, UploadProgress>>,
     pub active_upload_id: RwLock<Option<String>>,
+    /// 全局复用直连 HTTP 客户端（Keep-Alive 连接池，绕过全局代理，专用于百度网盘与企业微信）
+    pub direct_client: reqwest::Client,
+    /// 串行化百度 Token 刷新，防止并发上传同时触发刷新竞态
+    pub token_refresh_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -43,15 +48,24 @@ impl AppState {
         history: Vec<RunRecord>,
         logger: LogManager,
     ) -> Arc<Self> {
+        let direct_client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("backup-panel")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Arc::new(Self {
             store,
             config: RwLock::new(config),
             history: RwLock::new(history),
             sessions: SessionStore::new(),
+            login_limiter: LoginRateLimiter::new(),
             is_running: AtomicBool::new(false),
             logger,
             upload_progress: RwLock::new(HashMap::new()),
             active_upload_id: RwLock::new(None),
+            direct_client,
+            token_refresh_lock: Mutex::new(()),
         })
     }
 

@@ -1,26 +1,28 @@
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
 use chrono::{DateTime, Local};
 use rust_embed::RustEmbed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
 use crate::backup;
 use crate::baidu::{self, ProgressTracker};
-use crate::config::{BackupTask, BackupTaskKind, BaiduConfig, UpdateConfig, WechatConfig};
+use crate::config::{
+    BackupTask, BackupTaskKind, BaiduConfig, LogConfig, ScheduleConfig, UpdateConfig, WechatConfig,
+};
 use crate::scheduler;
 use crate::state::{AppState, UploadProgress};
 use crate::updater;
@@ -31,24 +33,27 @@ use crate::wechat;
 struct FrontendAssets;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        // 鉴权
-        .route("/api/auth/me", get(auth_me))
-        .route("/api/auth/login", post(auth_login))
-        .route("/api/auth/logout", post(auth_logout))
+    let protected_api = Router::new()
         .route("/api/auth/password", post(auth_change_password))
-        // 总览与配置
+        // 总览与备份目录文件操作
         .route("/api/dashboard", get(get_dashboard))
+        .route("/api/backup-files/{name}", get(download_backup_file))
+        .route("/api/backup-files/{name}", delete(delete_backup_file))
+        // 任务管理与单任务测试
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", put(update_task))
         .route("/api/tasks/{id}", delete(delete_task))
+        .route("/api/tasks/{id}/test", post(test_single_task))
+        // 定时、通知、网盘设置
         .route("/api/settings/schedule", put(update_schedule))
         .route("/api/settings/wechat", put(update_wechat))
         .route("/api/settings/wechat/test", post(test_wechat))
         .route("/api/settings/baidu", put(update_baidu))
-        // 百度网盘授权与上传
+        // 百度网盘授权、文件浏览与上传
         .route("/api/baidu/auth-url", get(get_baidu_auth_url))
         .route("/api/baidu/authorize", post(authorize_baidu))
+        .route("/api/baidu/remote-files", get(list_baidu_remote_files))
+        .route("/api/baidu/remote-files/delete", post(delete_baidu_remote_file))
         .route("/api/baidu/upload-local-path", post(upload_local_path))
         .route("/api/baidu/upload-progress/{id}", get(get_upload_progress))
         // 浏览器直传百度网盘（不落盘服务器，4MB 分片内存直转）
@@ -60,26 +65,55 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/baidu/direct/create", post(direct_create_handler))
         .route(
             "/api/baidu/upload-file",
-            post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)), // 兼容旧版单请求直传
+            post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
         )
         // 手动触发与历史
         .route("/api/run/backup", post(trigger_backup))
         .route("/api/run/upload-backup-dir", post(trigger_upload_dir))
         .route("/api/history", get(get_history))
-        // 在线更新与服务配置
-        .route("/api/system/version", get(get_version))
+        // 在线更新、服务端口与配置导入导出
         .route("/api/system/server", put(update_server_config))
         .route("/api/system/update/config", put(update_updater_config))
         .route("/api/system/update/check", post(check_system_update))
         .route("/api/system/update/apply", post(apply_system_update))
+        .route("/api/system/config/export", get(export_config))
+        .route("/api/system/config/import", post(import_config))
         // 日志级别与实时日志
         .route("/api/system/logs", get(get_system_logs))
         .route("/api/system/logs/level", put(set_log_level))
         .route("/api/system/logs/clear", post(clear_system_logs))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    Router::new()
+        // 公开路由（登录、会话探测、版本号）
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/system/version", get(get_version))
+        .merge(protected_api)
         // 前后端分离产物静态托管 + SPA 回退
         .fallback(serve_frontend)
-        .layer(CorsLayer::very_permissive())
         .with_state(state)
+}
+
+async fn require_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let cookie = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+    if let Some(token) = extract_session_token(cookie) {
+        if state.sessions.validate(&token).await {
+            return next.run(request).await;
+        }
+    }
+    err_resp(StatusCode::UNAUTHORIZED, "未登录或会话已过期").into_response()
 }
 
 async fn serve_frontend(uri: Uri) -> Response {
@@ -112,7 +146,6 @@ async fn serve_frontend(uri: Uri) -> Response {
             .into_response();
     }
 
-    // SPA 回退到 index.html
     if let Some(index) = FrontendAssets::get("index.html") {
         return (
             StatusCode::OK,
@@ -128,27 +161,32 @@ async fn serve_frontend(uri: Uri) -> Response {
     (StatusCode::NOT_FOUND, "Frontend assets not found").into_response()
 }
 
-async fn ensure_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
-    let cookie = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok());
-    if let Some(token) = extract_session_token(cookie) {
-        if state.sessions.validate(&token).await {
-            return Ok(());
-        }
-    }
-    Err((
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "未登录或会话已过期" })),
-    ))
-}
-
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
 
+fn client_key_from_headers(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim) {
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if !real_ip.trim().is_empty() {
+            return real_ip.trim().to_string();
+        }
+    }
+    "direct".to_string()
+}
+
 async fn auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
-    let authed = ensure_auth(&state, &headers).await.is_ok();
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let authed = match extract_session_token(cookie) {
+        Some(tok) => state.sessions.validate(&tok).await,
+        None => false,
+    };
     let username = if authed {
         Some(state.config.read().await.auth.username.clone())
     } else {
@@ -168,17 +206,35 @@ struct LoginReq {
 
 async fn auth_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
+    let client_key = client_key_from_headers(&headers);
+    if let Err(remaining) = state.login_limiter.check_allowed(&client_key).await {
+        return err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("连续登录失败次数过多，请 {remaining} 秒后再试"),
+        )
+        .into_response();
+    }
+
     let cfg = state.config.read().await;
     let ok = req.username.trim() == cfg.auth.username
         && verify_password(&cfg.auth.password_salt, &req.password, &cfg.auth.password_hash);
     drop(cfg);
 
     if !ok {
+        if let Some(lock_secs) = state.login_limiter.record_failure(&client_key).await {
+            return err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("连续失败 5 次，已临时锁定 {lock_secs} 秒"),
+            )
+            .into_response();
+        }
         return err_resp(StatusCode::UNAUTHORIZED, "用户名或密码错误").into_response();
     }
 
+    state.login_limiter.record_success(&client_key).await;
     let token = state.sessions.create_session().await;
     let cookie = format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800"
@@ -193,9 +249,9 @@ async fn auth_login(
 }
 
 async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(token) = extract_session_token(
-        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
-    ) {
+    if let Some(token) =
+        extract_session_token(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+    {
         state.sessions.remove(&token).await;
     }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
@@ -215,10 +271,8 @@ struct ChangePasswordReq {
 
 async fn auth_change_password(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<ChangePasswordReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     if req.new_password.len() < 6 {
         return Err(err_resp(StatusCode::BAD_REQUEST, "新密码长度不能少于 6 位"));
     }
@@ -276,12 +330,69 @@ fn list_backup_files(dir: &str) -> Vec<Value> {
     files
 }
 
+fn validate_safe_filename(name: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "非法文件名"));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn download_backup_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let safe_name = match validate_safe_filename(&name) {
+        Ok(n) => n,
+        Err(e) => return e.into_response(),
+    };
+    let backup_dir = state.config.read().await.server.backup_dir.clone();
+    let file_path = PathBuf::from(backup_dir).join(&safe_name);
+    if !file_path.is_file() {
+        return err_resp(StatusCode::NOT_FOUND, "文件不存在").into_response();
+    }
+
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => {
+            let disposition = format!("attachment; filename=\"{}\"", safe_name.replace('"', "_"));
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("读取文件失败: {e}"))
+            .into_response(),
+    }
+}
+
+async fn delete_backup_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let safe_name = validate_safe_filename(&name)?;
+    let backup_dir = state.config.read().await.server.backup_dir.clone();
+    let file_path = PathBuf::from(backup_dir).join(&safe_name);
+    if !file_path.is_file() {
+        return Err(err_resp(StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    tokio::fs::remove_file(&file_path)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("删除文件失败: {e}")))?;
+    Ok(Json(json!({ "ok": true, "message": format!("已删除 {safe_name}") })))
+}
+
 async fn get_dashboard(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let cfg = state.config.read().await.clone();
     let history = state.history.read().await.clone();
     let next_run = if cfg.schedule.enabled {
@@ -326,10 +437,8 @@ struct TaskPayload {
 
 async fn create_task(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(payload): Json<TaskPayload>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     if payload.name.trim().is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "任务名称不能为空"));
     }
@@ -353,12 +462,9 @@ async fn create_task(
 
 async fn update_task(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<TaskPayload>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let mut cfg = state.config.write().await;
     let Some(existing) = cfg.tasks.iter_mut().find(|t| t.id == id) else {
         return Err(err_resp(StatusCode::NOT_FOUND, "未找到该任务"));
@@ -379,11 +485,8 @@ async fn update_task(
 
 async fn delete_task(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let mut cfg = state.config.write().await;
     let before = cfg.tasks.len();
     cfg.tasks.retain(|t| t.id != id);
@@ -398,6 +501,26 @@ async fn delete_task(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn test_single_task(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (task, backup_dir) = {
+        let cfg = state.config.read().await;
+        let Some(t) = cfg.tasks.iter().find(|t| t.id == id).cloned() else {
+            return Err(err_resp(StatusCode::NOT_FOUND, "未找到该任务"));
+        };
+        (t, PathBuf::from(&cfg.server.backup_dir))
+    };
+
+    let _ = tokio::fs::create_dir_all(&backup_dir).await;
+    let result = backup::execute_single_task(&task, &backup_dir).await;
+    Ok(Json(json!({
+        "ok": result.success,
+        "result": result
+    })))
+}
+
 #[derive(Deserialize)]
 struct UpdateScheduleReq {
     backup_dir: String,
@@ -410,16 +533,12 @@ struct UpdateScheduleReq {
 
 async fn update_schedule(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<UpdateScheduleReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     if req.backup_dir.trim().is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "备份目录不能为空"));
     }
 
-    // 校验 Cron 表达式
     let next_run = scheduler::next_run_time(&req.cron_expr)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
@@ -444,11 +563,8 @@ async fn update_schedule(
 
 async fn update_wechat(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<WechatConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let mut cfg = state.config.write().await;
     cfg.wechat = req;
     state
@@ -461,9 +577,7 @@ async fn update_wechat(
 
 async fn test_wechat(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let wechat_cfg = state.config.read().await.wechat.clone();
     if wechat_cfg.webhook_url.trim().is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "请先填写并保存 Webhook URL"));
@@ -473,6 +587,7 @@ async fn test_wechat(
         webhook_url: wechat_cfg.webhook_url,
     };
     wechat::send_wechat_notice(
+        &state.direct_client,
         &test_cfg,
         &format!(
             "【备份面板测试通知】\n连接成功！\n发送时间: {}",
@@ -480,16 +595,15 @@ async fn test_wechat(
         ),
     )
     .await;
-    Ok(Json(json!({ "ok": true, "message": "测试消息已发送，请检查企业微信群" })))
+    Ok(Json(
+        json!({ "ok": true, "message": "测试消息已发送，请检查企业微信群" }),
+    ))
 }
 
 async fn update_baidu(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<BaiduConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let mut cfg = state.config.write().await;
     cfg.baidu = req;
     state
@@ -502,9 +616,7 @@ async fn update_baidu(
 
 async fn get_baidu_auth_url(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let baidu_cfg = state.config.read().await.baidu.clone();
     let url = baidu::build_auth_url(&baidu_cfg).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({ "auth_url": url })))
@@ -517,21 +629,65 @@ struct AuthorizeBaiduReq {
 
 async fn authorize_baidu(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<AuthorizeBaiduReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     if req.code.trim().is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "授权码 code 不能为空"));
     }
     let baidu_cfg = state.config.read().await.baidu.clone();
-    baidu::exchange_code(&baidu_cfg, &state.store, &req.code)
+    baidu::exchange_code(&state.direct_client, &baidu_cfg, &state.store, &req.code)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
 
     Ok(Json(json!({
         "ok": true,
         "status": baidu::token_status(&state.store)
+    })))
+}
+
+#[derive(Deserialize)]
+struct RemoteFilesQuery {
+    dir: Option<String>,
+}
+
+async fn list_baidu_remote_files(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RemoteFilesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    let dir = q
+        .dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| baidu_cfg.remote_base_path.clone());
+    let files = baidu::list_remote_files(&dir, &baidu_cfg, &state)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "dir": dir,
+        "files": files
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeleteRemoteFileReq {
+    path: String,
+}
+
+async fn delete_baidu_remote_file(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DeleteRemoteFileReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.path.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "网盘路径不能为空"));
+    }
+    let baidu_cfg = state.config.read().await.baidu.clone();
+    baidu::delete_remote_file(req.path.trim(), &baidu_cfg, &state)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": format!("已删除网盘路径: {}", req.path.trim())
     })))
 }
 
@@ -544,21 +700,16 @@ struct UploadLocalPathReq {
 
 async fn get_upload_progress(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let progress = state.get_upload_progress(&id).await;
     Ok(Json(json!({ "progress": progress })))
 }
 
 async fn upload_local_path(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<UploadLocalPathReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let local_path = PathBuf::from(req.local_path.trim());
     if !local_path.exists() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "服务器本地路径不存在"));
@@ -594,7 +745,7 @@ async fn upload_local_path(
             &local_path,
             &remote_path,
             &baidu_cfg,
-            &state.store,
+            &state,
             Some(&tracker),
         )
         .await;
@@ -643,14 +794,10 @@ async fn upload_local_path(
             }
         }
     } else {
-        let results = baidu::upload_directory(
-            &local_path,
-            &baidu_cfg,
-            &state.store,
-            Some((state.clone(), upload_id.clone())),
-        )
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+        let results =
+            baidu::upload_directory(&local_path, &baidu_cfg, &state, Some(upload_id.clone()))
+                .await
+                .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
         let ok = results.iter().filter(|r| r.success).count();
         let total = results.len();
         Ok(Json(json!({
@@ -672,10 +819,8 @@ struct DirectPrecreateReq {
 
 async fn direct_precreate_handler(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<DirectPrecreateReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let clean_name = req.file_name.trim().replace(['/', '\\'], "_");
     if clean_name.is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "文件名不能为空"));
@@ -694,7 +839,7 @@ async fn direct_precreate_handler(
         req.size,
         &req.block_list,
         &baidu_cfg,
-        &state.store,
+        &state,
     )
     .await
     .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
@@ -715,11 +860,9 @@ struct DirectPartQuery {
 
 async fn direct_upload_part_handler(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(q): Query<DirectPartQuery>,
     body: Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let baidu_cfg = state.config.read().await.baidu.clone();
     baidu::direct_upload_part(
         &q.remote_path,
@@ -727,7 +870,7 @@ async fn direct_upload_part_handler(
         q.partseq,
         body.to_vec(),
         &baidu_cfg,
-        &state.store,
+        &state,
     )
     .await
     .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
@@ -745,10 +888,8 @@ struct DirectCreateReq {
 
 async fn direct_create_handler(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<DirectCreateReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let baidu_cfg = state.config.read().await.baidu.clone();
     baidu::direct_create_file(
         &req.remote_path,
@@ -756,7 +897,7 @@ async fn direct_create_handler(
         &req.uploadid,
         &req.block_list,
         &baidu_cfg,
-        &state.store,
+        &state,
     )
     .await
     .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
@@ -775,12 +916,9 @@ struct UploadBrowserQuery {
 
 async fn upload_browser_file(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(query): Query<UploadBrowserQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
-
     let upload_id = query
         .upload_id
         .filter(|s| !s.trim().is_empty())
@@ -807,37 +945,31 @@ async fn upload_browser_file(
 
             let tmp_dir = state.store.data_dir.join("tmp_uploads");
             let _ = tokio::fs::create_dir_all(&tmp_dir).await;
-            let tmp_path = tmp_dir.join(format!("{}_{}", Uuid::new_v4(), original_name.replace(['/', '\\'], "_")));
+            let tmp_path = tmp_dir.join(format!(
+                "{}_{}",
+                Uuid::new_v4(),
+                original_name.replace(['/', '\\'], "_")
+            ));
 
-            let mut file = tokio::fs::File::create(&tmp_path)
-                .await
-                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("创建临时文件失败: {e}")))?;
+            let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("创建临时文件失败: {e}"),
+                )
+            })?;
 
             while let Some(chunk) = field
                 .chunk()
                 .await
                 .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("读取上传流失败: {e}")))?
             {
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("写入临时文件失败: {e}")))?;
+                file.write_all(&chunk).await.map_err(|e| {
+                    err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("写入临时文件失败: {e}"),
+                    )
+                })?;
                 received_bytes += chunk.len() as u64;
-                state
-                    .set_upload_progress(UploadProgress {
-                        id: upload_id.clone(),
-                        file_name: original_name.clone(),
-                        remote_path: String::new(),
-                        phase: "receiving".into(),
-                        current_file_index: 1,
-                        total_files: 1,
-                        uploaded_parts: 0,
-                        total_parts: 0,
-                        uploaded_bytes: received_bytes,
-                        total_bytes: received_bytes,
-                        percent: 2,
-                        message: format!("服务器正在接收文件 ({received_bytes} 字节)..."),
-                    })
-                    .await;
             }
             file.flush().await.ok();
             temp_file_path = Some(tmp_path);
@@ -863,60 +995,19 @@ async fn upload_browser_file(
         total_files: 1,
     };
 
-    let upload_res = baidu::upload_single_file(
-        &tmp_path,
-        &remote_path,
-        &baidu_cfg,
-        &state.store,
-        Some(&tracker),
-    )
-    .await;
+    let upload_res =
+        baidu::upload_single_file(&tmp_path, &remote_path, &baidu_cfg, &state, Some(&tracker))
+            .await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
 
     match upload_res {
-        Ok(()) => {
-            state
-                .set_upload_progress(UploadProgress {
-                    id: upload_id.clone(),
-                    file_name: original_name,
-                    remote_path: remote_path.clone(),
-                    phase: "done".into(),
-                    current_file_index: 1,
-                    total_files: 1,
-                    uploaded_parts: 1,
-                    total_parts: 1,
-                    uploaded_bytes: received_bytes,
-                    total_bytes: received_bytes,
-                    percent: 100,
-                    message: format!("已上传至百度网盘: {remote_path}"),
-                })
-                .await;
-            Ok(Json(json!({
-                "ok": true,
-                "upload_id": upload_id,
-                "remote_path": remote_path,
-                "message": format!("已上传至百度网盘: {remote_path}")
-            })))
-        }
-        Err(e) => {
-            state
-                .set_upload_progress(UploadProgress {
-                    id: upload_id,
-                    file_name: original_name,
-                    remote_path,
-                    phase: "error".into(),
-                    current_file_index: 1,
-                    total_files: 1,
-                    uploaded_parts: 0,
-                    total_parts: 0,
-                    uploaded_bytes: 0,
-                    total_bytes: received_bytes,
-                    percent: 0,
-                    message: e.clone(),
-                })
-                .await;
-            Err(err_resp(StatusCode::BAD_GATEWAY, e))
-        }
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "upload_id": upload_id,
+            "remote_path": remote_path,
+            "message": format!("已上传至百度网盘: {remote_path}")
+        }))),
+        Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
     }
 }
 
@@ -927,10 +1018,8 @@ struct TriggerBackupReq {
 
 async fn trigger_backup(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     payload: Option<Json<TriggerBackupReq>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let upload_opt = payload.and_then(|p| p.0.upload_baidu);
     let run_id = backup::run_backup_job(state, "manual", upload_opt)
         .await
@@ -940,9 +1029,7 @@ async fn trigger_backup(
 
 async fn trigger_upload_dir(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let run_id = backup::run_upload_only_job(state)
         .await
         .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
@@ -951,9 +1038,7 @@ async fn trigger_upload_dir(
 
 async fn get_history(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let history = state.history.read().await.clone();
     Ok(Json(json!({ "history": history })))
 }
@@ -976,12 +1061,13 @@ fn default_true() -> bool {
 
 async fn update_server_config(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<UpdateServerReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     if req.port == 0 {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "端口必须在 1 ~ 65535 之间"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "端口必须在 1 ~ 65535 之间",
+        ));
     }
 
     let mut cfg = state.config.write().await;
@@ -1033,10 +1119,8 @@ async fn update_server_config(
 
 async fn update_updater_config(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<UpdateConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let mut cfg = state.config.write().await;
     cfg.update = req;
     state
@@ -1048,10 +1132,8 @@ async fn update_updater_config(
 
 async fn check_system_update(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     payload: Option<Json<UpdateConfig>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let update_cfg = match payload {
         Some(Json(c)) => c,
         None => state.config.read().await.update.clone(),
@@ -1064,10 +1146,8 @@ async fn check_system_update(
 
 async fn apply_system_update(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     payload: Option<Json<UpdateConfig>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     if state.is_running.load(Ordering::SeqCst) {
         return Err(err_resp(
             StatusCode::CONFLICT,
@@ -1088,6 +1168,70 @@ async fn apply_system_update(
     })))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PortableConfig {
+    backup_dir: String,
+    schedule: ScheduleConfig,
+    tasks: Vec<BackupTask>,
+    baidu: BaiduConfig,
+    wechat: WechatConfig,
+    #[serde(default)]
+    update: UpdateConfig,
+    #[serde(default)]
+    logging: LogConfig,
+}
+
+async fn export_config(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = state.config.read().await;
+    let portable = PortableConfig {
+        backup_dir: cfg.server.backup_dir.clone(),
+        schedule: cfg.schedule.clone(),
+        tasks: cfg.tasks.clone(),
+        baidu: cfg.baidu.clone(),
+        wechat: cfg.wechat.clone(),
+        update: cfg.update.clone(),
+        logging: cfg.logging.clone(),
+    };
+    Json(json!({
+        "exported_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "version": updater::CURRENT_VERSION,
+        "config": portable
+    }))
+}
+
+async fn import_config(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PortableConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.backup_dir.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "backup_dir 不能为空"));
+    }
+    if req.schedule.enabled {
+        scheduler::parse_cron(&req.schedule.cron_expr)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    }
+
+    let mut cfg = state.config.write().await;
+    cfg.server.backup_dir = req.backup_dir.trim().to_string();
+    cfg.schedule = req.schedule;
+    cfg.tasks = req.tasks;
+    cfg.baidu = req.baidu;
+    cfg.wechat = req.wechat;
+    cfg.update = req.update;
+    cfg.logging = req.logging.clone();
+
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let _ = state.logger.set_level(&req.logging.level);
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "配置导入成功并已立即生效"
+    })))
+}
+
 #[derive(Deserialize)]
 struct LogQuery {
     limit: Option<usize>,
@@ -1097,10 +1241,8 @@ struct LogQuery {
 
 async fn get_system_logs(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(q): Query<LogQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let current_level = state.config.read().await.logging.level.clone();
     let lines = state.logger.buffer.query(
         q.limit.unwrap_or(200),
@@ -1121,10 +1263,8 @@ struct SetLogLevelReq {
 
 async fn set_log_level(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<SetLogLevelReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     let normalized = state
         .logger
         .set_level(&req.level)
@@ -1146,9 +1286,7 @@ async fn set_log_level(
 
 async fn clear_system_logs(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    ensure_auth(&state, &headers).await?;
     state.logger.buffer.clear();
     Ok(Json(json!({ "ok": true, "message": "日志缓冲已清空" })))
 }

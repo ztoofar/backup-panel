@@ -16,5 +16,21 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/@ant-design/icons')) {
+            return 'vendor-icons';
+          }
+          if (id.includes('node_modules/antd/') || id.includes('node_modules/rc-')) {
+            return 'vendor-antd';
+          }
+        },
+      },
+    },
   },
 });

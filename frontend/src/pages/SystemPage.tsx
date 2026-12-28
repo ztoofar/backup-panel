@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react';
-import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Row, Space, Typography } from 'antd';
-import { ApiOutlined, CloudDownloadOutlined, LockOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
+import { Alert, App, Button, Card, Col, Form, Input, InputNumber, Row, Space, Typography, Upload } from 'antd';
+import {
+  ApiOutlined,
+  CloudDownloadOutlined,
+  DownloadOutlined,
+  LockOutlined,
+  SaveOutlined,
+  SyncOutlined,
+  UploadOutlined,
+} from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 import type { DashboardData, UpdateCheckResult } from '../types';
 
@@ -32,6 +40,43 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
   const [applying, setApplying] = useState(false);
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
   const [savingPwd, setSavingPwd] = useState(false);
+  const [importing, setImporting] = useState(false);
+
+  const handleExportConfig = async () => {
+    try {
+      const res = await apiRequest<{ config: Record<string, unknown> }>('/api/system/config/export');
+      const blob = new Blob([JSON.stringify(res.config, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `backup-panel-config-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      message.success('配置文件已导出');
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '导出失败');
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const payload = parsed.config ? parsed.config : parsed;
+      const res = await apiRequest<{ message?: string }>('/api/system/config/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      message.success(res.message || '配置导入成功');
+      onRefresh();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '导入失败，请确认 JSON 格式正确');
+    } finally {
+      setImporting(false);
+    }
+  };
 
   useEffect(() => {
     const parsed = parseListenAddr(data.listen_addr || '0.0.0.0:8080');
@@ -273,26 +318,54 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
         )}
       </Card>
 
-      <Card className="scifi-card" title={<Space><LockOutlined /><span>修改管理员密码</span></Space>} style={{ maxWidth: 480 }}>
-        <Form form={pwdForm} layout="vertical" onFinish={handlePasswordChange}>
-          <Form.Item name="old_password" label="原密码" rules={[{ required: true, message: '请输入原密码' }]}>
-            <Input.Password />
-          </Form.Item>
-          <Form.Item
-            name="new_password"
-            label="新密码（至少 6 位）"
-            rules={[
-              { required: true, message: '请输入新密码' },
-              { min: 6, message: '新密码长度不能少于 6 位' },
-            ]}
-          >
-            <Input.Password />
-          </Form.Item>
-          <Button type="primary" danger htmlType="submit" loading={savingPwd}>
-            更新密码
-          </Button>
-        </Form>
-      </Card>
+      <Row gutter={[16, 16]}>
+        <Col xs={24} lg={12}>
+          <Card className="scifi-card" title="配置迁移（导入 / 导出）">
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 14 }}>
+              导出所有备份任务、定时调度、百度网盘和企业微信配置（不包含管理员密码与监听端口），方便快速迁移到新服务器。
+            </Typography.Paragraph>
+            <Space wrap>
+              <Button icon={<DownloadOutlined />} onClick={() => void handleExportConfig()}>
+                导出配置 JSON
+              </Button>
+              <Upload
+                accept=".json"
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  void handleImportFile(file);
+                  return false;
+                }}
+              >
+                <Button icon={<UploadOutlined />} loading={importing}>
+                  导入配置 JSON
+                </Button>
+              </Upload>
+            </Space>
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card className="scifi-card" title={<Space><LockOutlined /><span>修改管理员密码</span></Space>}>
+            <Form form={pwdForm} layout="vertical" onFinish={handlePasswordChange}>
+              <Form.Item name="old_password" label="原密码" rules={[{ required: true, message: '请输入原密码' }]}>
+                <Input.Password />
+              </Form.Item>
+              <Form.Item
+                name="new_password"
+                label="新密码（至少 6 位）"
+                rules={[
+                  { required: true, message: '请输入新密码' },
+                  { min: 6, message: '新密码长度不能少于 6 位' },
+                ]}
+              >
+                <Input.Password />
+              </Form.Item>
+              <Button type="primary" danger htmlType="submit" loading={savingPwd}>
+                更新密码
+              </Button>
+            </Form>
+          </Card>
+        </Col>
+      </Row>
     </Space>
   );
 }

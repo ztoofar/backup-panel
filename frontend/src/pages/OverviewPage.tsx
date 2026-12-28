@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { App, Button, Card, Col, Collapse, Progress, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
+import { App, Button, Card, Col, Collapse, Popconfirm, Progress, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
 import {
   CloudUploadOutlined,
+  DeleteOutlined,
+  DownloadOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   ScheduleOutlined,
@@ -57,6 +59,19 @@ export default function OverviewPage({ data, onRefresh }: Props) {
   const handleManualRefresh = () => {
     onRefresh();
     message.success('已刷新面板状态');
+  };
+
+  const handleDeleteLocalFile = async (name: string) => {
+    try {
+      const res = await apiRequest<{ message?: string }>(
+        `/api/backup-files/${encodeURIComponent(name)}`,
+        { method: 'DELETE' },
+      );
+      message.success(res.message || `已删除 ${name}`);
+      onRefresh();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '删除失败');
+    }
   };
 
   const enabledTasks = data.tasks.filter((t) => t.enabled).length;
@@ -182,6 +197,27 @@ export default function OverviewPage({ data, onRefresh }: Props) {
             { title: '文件名', dataIndex: 'name', render: (v: string) => <span className="mono">{v}</span> },
             { title: '大小', dataIndex: 'size', width: 120, render: (v: number) => formatBytes(v) },
             { title: '最后修改时间', dataIndex: 'modified', width: 180 },
+            {
+              title: '操作',
+              width: 140,
+              render: (_, r: { name: string }) => (
+                <Space>
+                  <Button
+                    size="small"
+                    icon={<DownloadOutlined />}
+                    href={`/api/backup-files/${encodeURIComponent(r.name)}`}
+                  >
+                    下载
+                  </Button>
+                  <Popconfirm
+                    title={`确认删除本地备份文件 ${r.name}？`}
+                    onConfirm={() => void handleDeleteLocalFile(r.name)}
+                  >
+                    <Button size="small" danger icon={<DeleteOutlined />} />
+                  </Popconfirm>
+                </Space>
+              ),
+            },
           ]}
         />
       </Card>

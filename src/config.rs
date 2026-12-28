@@ -64,6 +64,8 @@ pub enum BackupTaskKind {
     LocalPath {
         source_path: String,
         output_name: String,
+        #[serde(default)]
+        exclude_patterns: Vec<String>,
     },
     /// 通过 SCP 从远程服务器拉取文件
     RemoteScp {
@@ -89,6 +91,9 @@ pub struct BaiduConfig {
     pub remote_base_path: String,
     /// true 使用 rtype=3 覆盖同名文件；false 使用 rtype=1 自动重命名
     pub overwrite: bool,
+    /// 是否按日期子目录归档（如 /apps/homebackup/2026-12-28/）
+    #[serde(default)]
+    pub archive_by_date: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +220,7 @@ impl AppConfig {
                     kind: BackupTaskKind::LocalPath {
                         source_path: "/root/shell".into(),
                         output_name: "shell.tar.gz".into(),
+                        exclude_patterns: Vec::new(),
                     },
                 },
                 BackupTask {
@@ -233,6 +239,7 @@ impl AppConfig {
                 redirect_uri: "oob".into(),
                 remote_base_path: "/apps/homebackup/".into(),
                 overwrite: true,
+                archive_by_date: false,
             },
             wechat: WechatConfig {
                 enabled: false,
@@ -282,10 +289,23 @@ impl DataStore {
         }
     }
 
+    fn atomic_write(&self, target: &Path, content: &str, restrict_mode: bool) -> Result<(), String> {
+        let tmp = target.with_extension("json.tmp");
+        std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {e}"))?;
+        #[cfg(unix)]
+        if restrict_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = restrict_mode;
+        std::fs::rename(&tmp, target).map_err(|e| format!("原子替换文件失败: {e}"))
+    }
+
     pub fn save_config(&self, cfg: &AppConfig) -> Result<(), String> {
         let content =
             serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-        std::fs::write(self.config_path(), content).map_err(|e| format!("写入配置失败: {e}"))
+        self.atomic_write(&self.config_path(), &content, true)
     }
 
     pub fn load_token(&self) -> Option<BaiduToken> {
@@ -297,7 +317,7 @@ impl DataStore {
     pub fn save_token(&self, token: &BaiduToken) -> Result<(), String> {
         let content =
             serde_json::to_string_pretty(token).map_err(|e| format!("序列化 token 失败: {e}"))?;
-        std::fs::write(self.token_path(), content).map_err(|e| format!("写入 token 失败: {e}"))
+        self.atomic_write(&self.token_path(), &content, true)
     }
 
     pub fn load_history(&self) -> Vec<RunRecord> {
@@ -316,6 +336,6 @@ impl DataStore {
         };
         let content =
             serde_json::to_string_pretty(trimmed).map_err(|e| format!("序列化历史失败: {e}"))?;
-        std::fs::write(self.history_path(), content).map_err(|e| format!("写入历史失败: {e}"))
+        self.atomic_write(&self.history_path(), &content, false)
     }
 }

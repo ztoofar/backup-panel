@@ -8,23 +8,30 @@ import {
   Divider,
   Form,
   Input,
+  Popconfirm,
   Progress,
   Row,
   Space,
   Switch,
+  Table,
   Typography,
   Upload,
 } from 'antd';
 import {
+  ArrowLeftOutlined,
   CloudUploadOutlined,
+  DeleteOutlined,
+  FileOutlined,
+  FolderOutlined,
   InboxOutlined,
   KeyOutlined,
   LinkOutlined,
+  ReloadOutlined,
   SaveOutlined,
 } from '@ant-design/icons';
 import { apiRequest, formatBytes } from '../api/client';
 import { md5Bytes } from '../utils/md5';
-import type { DashboardData, UploadProgress } from '../types';
+import type { DashboardData, RemoteFileItem, UploadProgress } from '../types';
 
 const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB 分片
 
@@ -63,9 +70,52 @@ export default function BaiduPage({ data, onRefresh }: Props) {
   const [serverProgress, setServerProgress] = useState<UploadProgress | null>(null);
   const serverPollRef = useRef<number | null>(null);
 
+  // 网盘文件浏览
+  const [remoteDir, setRemoteDir] = useState(data.baidu.remote_base_path || '/apps/homebackup/');
+  const [remoteFiles, setRemoteFiles] = useState<RemoteFileItem[]>([]);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+
   useEffect(() => {
     form.setFieldsValue(data.baidu);
   }, [data.baidu, form]);
+
+  const loadRemoteFiles = async (dir?: string) => {
+    const target = dir ?? remoteDir;
+    setLoadingRemote(true);
+    try {
+      const res = await apiRequest<{ dir: string; files: RemoteFileItem[] }>(
+        `/api/baidu/remote-files?dir=${encodeURIComponent(target)}`,
+      );
+      setRemoteDir(res.dir);
+      setRemoteFiles(res.files || []);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '加载网盘目录失败');
+    } finally {
+      setLoadingRemote(false);
+    }
+  };
+
+  const handleDeleteRemote = async (path: string) => {
+    try {
+      const res = await apiRequest<{ message?: string }>('/api/baidu/remote-files/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      message.success(res.message || '已删除');
+      void loadRemoteFiles();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '删除失败');
+    }
+  };
+
+  const goParentDir = () => {
+    const clean = remoteDir.replace(/\/+$/, '');
+    const baseClean = (data.baidu.remote_base_path || '/apps').replace(/\/+$/, '');
+    if (clean === baseClean || !clean.includes('/')) return;
+    const parent = clean.slice(0, clean.lastIndexOf('/')) || '/';
+    void loadRemoteFiles(parent);
+  };
 
   useEffect(() => {
     return () => {
@@ -348,9 +398,18 @@ export default function BaiduPage({ data, onRefresh }: Props) {
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item name="overwrite" label="同名文件直接覆盖（关闭则自动重命名）" valuePropName="checked">
-            <Switch />
-          </Form.Item>
+          <Space wrap size={24}>
+            <Form.Item name="overwrite" label="同名文件直接覆盖（关闭则自动重命名）" valuePropName="checked">
+              <Switch />
+            </Form.Item>
+            <Form.Item
+              name="archive_by_date"
+              label="按日期子目录归档（如 /apps/.../2026-12-28/，防止覆盖历史备份）"
+              valuePropName="checked"
+            >
+              <Switch />
+            </Form.Item>
+          </Space>
           <Space wrap>
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
               保存网盘配置
@@ -494,6 +553,87 @@ export default function BaiduPage({ data, onRefresh }: Props) {
           </Card>
         </Col>
       </Row>
+      <Card
+        className="scifi-card"
+        title={
+          <Space>
+            <FolderOutlined />
+            <span>网盘文件浏览</span>
+            <Typography.Text type="secondary" className="mono">
+              {remoteDir}
+            </Typography.Text>
+          </Space>
+        }
+        extra={
+          <Space>
+            <Button size="small" icon={<ArrowLeftOutlined />} onClick={goParentDir}>
+              返回上级
+            </Button>
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<ReloadOutlined />}
+              loading={loadingRemote}
+              onClick={() => void loadRemoteFiles()}
+            >
+              加载 / 刷新
+            </Button>
+          </Space>
+        }
+      >
+        <Table<RemoteFileItem>
+          size="small"
+          rowKey="fs_id"
+          loading={loadingRemote}
+          dataSource={remoteFiles}
+          pagination={{ pageSize: 10, hideOnSinglePage: true }}
+          columns={[
+            {
+              title: '名称',
+              dataIndex: 'server_filename',
+              render: (v: string, r) =>
+                r.isdir === 1 ? (
+                  <Typography.Link onClick={() => void loadRemoteFiles(r.path)}>
+                    <Space size={6}>
+                      <FolderOutlined />
+                      <span className="mono">{v}/</span>
+                    </Space>
+                  </Typography.Link>
+                ) : (
+                  <Space size={6}>
+                    <FileOutlined />
+                    <span className="mono">{v}</span>
+                  </Space>
+                ),
+            },
+            {
+              title: '大小',
+              dataIndex: 'size',
+              width: 120,
+              render: (v: number, r) => (r.isdir === 1 ? '-' : formatBytes(v)),
+            },
+            {
+              title: '修改时间',
+              dataIndex: 'server_mtime',
+              width: 170,
+              render: (v: number) => (v ? new Date(v * 1000).toLocaleString('zh-CN') : '-'),
+            },
+            {
+              title: '操作',
+              width: 90,
+              render: (_, r) => (
+                <Popconfirm
+                  title={`确认从百度网盘删除 ${r.server_filename}？`}
+                  onConfirm={() => void handleDeleteRemote(r.path)}
+                >
+                  <Button size="small" danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              ),
+            },
+          ]}
+        />
+      </Card>
     </Space>
   );
 }

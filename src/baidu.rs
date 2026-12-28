@@ -1,5 +1,6 @@
 use md5::{Digest, Md5};
 use reqwest::multipart;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::fs::File;
@@ -15,12 +16,14 @@ use crate::state::{AppState, UploadProgress};
 
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB 分片
 
-fn build_direct_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .user_agent("backup-panel")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFileItem {
+    pub fs_id: u64,
+    pub path: String,
+    pub server_filename: String,
+    pub size: u64,
+    pub isdir: i32,
+    pub server_mtime: i64,
 }
 
 fn format_err_chain(e: &dyn Error) -> String {
@@ -57,6 +60,7 @@ pub fn build_auth_url(cfg: &BaiduConfig) -> Result<String, String> {
 }
 
 pub async fn exchange_code(
+    client: &reqwest::Client,
     cfg: &BaiduConfig,
     store: &DataStore,
     code: &str,
@@ -70,7 +74,6 @@ pub async fn exchange_code(
         cfg.redirect_uri.trim()
     };
 
-    let client = build_direct_client();
     let resp = client
         .post("https://openapi.baidu.com/oauth/2.0/token")
         .query(&[
@@ -100,11 +103,11 @@ pub async fn exchange_code(
 }
 
 async fn refresh_token(
+    client: &reqwest::Client,
     cfg: &BaiduConfig,
     store: &DataStore,
     refresh_tok: &str,
 ) -> Result<BaiduToken, String> {
-    let client = build_direct_client();
     let resp = client
         .post("https://openapi.baidu.com/oauth/2.0/token")
         .query(&[
@@ -132,17 +135,31 @@ async fn refresh_token(
     Ok(token)
 }
 
-pub async fn get_valid_token(cfg: &BaiduConfig, store: &DataStore) -> Result<BaiduToken, String> {
-    let token = store
+pub async fn get_valid_token(
+    cfg: &BaiduConfig,
+    state: &AppState,
+) -> Result<BaiduToken, String> {
+    let token = state
+        .store
         .load_token()
-        .ok_or_else(|| "尚未授权百度网盘，请在面板“网盘设置”中完成 OAuth 授权".to_string())?;
+        .ok_or_else(|| "尚未授权百度网盘，请在面板“百度网盘”中完成 OAuth 授权".to_string())?;
 
-    if now_unix() - token.timestamp > token.expires_in - 60 {
-        info!("百度网盘 Token 即将过期，正在自动刷新...");
-        refresh_token(cfg, store, &token.refresh_token).await
-    } else {
-        Ok(token)
+    if now_unix() - token.timestamp <= token.expires_in - 60 {
+        return Ok(token);
     }
+
+    // 串行化刷新，防止并发上传重复刷新导致竞态
+    let _guard = state.token_refresh_lock.lock().await;
+    let latest = state
+        .store
+        .load_token()
+        .ok_or_else(|| "尚未授权百度网盘".to_string())?;
+    if now_unix() - latest.timestamp <= latest.expires_in - 60 {
+        return Ok(latest);
+    }
+
+    info!("百度网盘 Token 即将过期，正在自动刷新...");
+    refresh_token(&state.direct_client, cfg, &state.store, &latest.refresh_token).await
 }
 
 pub fn token_status(store: &DataStore) -> Value {
@@ -419,7 +436,7 @@ pub async fn upload_single_file(
     local_path: &Path,
     remote_path: &str,
     cfg: &BaiduConfig,
-    store: &DataStore,
+    state: &AppState,
     tracker: Option<&ProgressTracker>,
 ) -> Result<(), String> {
     let file_name = local_path
@@ -442,7 +459,7 @@ pub async fn upload_single_file(
         .await;
     }
 
-    let token = get_valid_token(cfg, store).await?;
+    let token = get_valid_token(cfg, state).await?;
     let local_owned = local_path.to_path_buf();
 
     let (size, block_list) = tokio::task::spawn_blocking(move || scan_file_chunks_md5(&local_owned))
@@ -465,9 +482,9 @@ pub async fn upload_single_file(
         .await;
     }
 
-    let client = build_direct_client();
+    let client = &state.direct_client;
     let uploadid = precreate(
-        &client,
+        client,
         remote_path,
         size,
         &block_list,
@@ -489,7 +506,7 @@ pub async fn upload_single_file(
 
         info!("正在上传 {remote_path} 分片 {}/{total_parts}", part_idx + 1);
         if let Err(e) = upload_part(
-            &client,
+            client,
             remote_path,
             &uploadid,
             part_idx,
@@ -536,7 +553,7 @@ pub async fn upload_single_file(
             let chunk_len = chunk.len() as u64;
 
             if upload_part(
-                &client,
+                client,
                 remote_path,
                 &uploadid,
                 part_idx,
@@ -573,7 +590,7 @@ pub async fn upload_single_file(
     }
 
     create_file(
-        &client,
+        client,
         remote_path,
         size,
         &uploadid,
@@ -591,15 +608,15 @@ pub async fn upload_single_file(
 pub async fn upload_directory(
     local_dir: &Path,
     cfg: &BaiduConfig,
-    store: &DataStore,
-    progress_ctx: Option<(Arc<AppState>, String)>,
+    state: &Arc<AppState>,
+    upload_id: Option<String>,
 ) -> Result<Vec<UploadFileResult>, String> {
     if !local_dir.exists() {
         return Err(format!("本地备份目录不存在: {}", local_dir.display()));
     }
 
     // 提前校验一次 Token，避免每个文件都报同样错误
-    let _ = get_valid_token(cfg, store).await?;
+    let _ = get_valid_token(cfg, state).await?;
 
     let files: Vec<std::path::PathBuf> = WalkDir::new(local_dir)
         .into_iter()
@@ -619,14 +636,14 @@ pub async fn upload_directory(
             .to_string();
         let remote_path = normalize_remote_path(&cfg.remote_base_path, &rel);
 
-        let tracker = progress_ctx.as_ref().map(|(st, uid)| ProgressTracker {
-            state: st.clone(),
+        let tracker = upload_id.as_ref().map(|uid| ProgressTracker {
+            state: state.clone(),
             upload_id: uid.clone(),
             file_index: idx + 1,
             total_files,
         });
 
-        match upload_single_file(path, &remote_path, cfg, store, tracker.as_ref()).await {
+        match upload_single_file(path, &remote_path, cfg, state, tracker.as_ref()).await {
             Ok(()) => results.push(UploadFileResult {
                 local_path: path.display().to_string(),
                 remote_path,
@@ -642,24 +659,25 @@ pub async fn upload_directory(
         }
     }
 
-    if let Some((st, uid)) = progress_ctx {
+    if let Some(uid) = upload_id {
         let ok = results.iter().filter(|r| r.success).count();
         let all_ok = ok == results.len();
-        st.set_upload_progress(UploadProgress {
-            id: uid,
-            file_name: local_dir.display().to_string(),
-            remote_path: cfg.remote_base_path.clone(),
-            phase: if all_ok { "done".into() } else { "error".into() },
-            current_file_index: total_files,
-            total_files,
-            uploaded_parts: 0,
-            total_parts: 0,
-            uploaded_bytes: 0,
-            total_bytes: 0,
-            percent: 100,
-            message: format!("目录上传完成：{ok}/{total_files} 成功"),
-        })
-        .await;
+        state
+            .set_upload_progress(UploadProgress {
+                id: uid,
+                file_name: local_dir.display().to_string(),
+                remote_path: cfg.remote_base_path.clone(),
+                phase: if all_ok { "done".into() } else { "error".into() },
+                current_file_index: total_files,
+                total_files,
+                uploaded_parts: 0,
+                total_parts: 0,
+                uploaded_bytes: 0,
+                total_bytes: 0,
+                percent: 100,
+                message: format!("目录上传完成：{ok}/{total_files} 成功"),
+            })
+            .await;
     }
 
     Ok(results)
@@ -671,12 +689,11 @@ pub async fn direct_precreate(
     size: u64,
     block_list: &[String],
     cfg: &BaiduConfig,
-    store: &DataStore,
+    state: &AppState,
 ) -> Result<String, String> {
-    let token = get_valid_token(cfg, store).await?;
-    let client = build_direct_client();
+    let token = get_valid_token(cfg, state).await?;
     precreate(
-        &client,
+        &state.direct_client,
         remote_path,
         size,
         block_list,
@@ -693,12 +710,11 @@ pub async fn direct_upload_part(
     partseq: usize,
     chunk: Vec<u8>,
     cfg: &BaiduConfig,
-    store: &DataStore,
+    state: &AppState,
 ) -> Result<(), String> {
-    let token = get_valid_token(cfg, store).await?;
-    let client = build_direct_client();
+    let token = get_valid_token(cfg, state).await?;
     upload_part(
-        &client,
+        &state.direct_client,
         remote_path,
         uploadid,
         partseq,
@@ -715,12 +731,11 @@ pub async fn direct_create_file(
     uploadid: &str,
     block_list: &[String],
     cfg: &BaiduConfig,
-    store: &DataStore,
+    state: &AppState,
 ) -> Result<(), String> {
-    let token = get_valid_token(cfg, store).await?;
-    let client = build_direct_client();
+    let token = get_valid_token(cfg, state).await?;
     create_file(
-        &client,
+        &state.direct_client,
         remote_path,
         size,
         uploadid,
@@ -729,6 +744,111 @@ pub async fn direct_create_file(
         cfg.overwrite,
     )
     .await
+}
+
+/// 列出百度网盘指定目录的文件列表
+pub async fn list_remote_files(
+    dir: &str,
+    cfg: &BaiduConfig,
+    state: &AppState,
+) -> Result<Vec<RemoteFileItem>, String> {
+    let token = get_valid_token(cfg, state).await?;
+    let clean_dir = if dir.trim().is_empty() {
+        cfg.remote_base_path.trim().trim_end_matches('/')
+    } else {
+        dir.trim().trim_end_matches('/')
+    };
+    let target_dir = if clean_dir.is_empty() { "/" } else { clean_dir };
+
+    let resp = state
+        .direct_client
+        .get("https://pan.baidu.com/rest/2.0/xpan/file")
+        .query(&[
+            ("method", "list"),
+            ("dir", target_dir),
+            ("order", "time"),
+            ("desc", "1"),
+            ("limit", "200"),
+            ("access_token", &token.access_token),
+        ])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("查询网盘目录失败: {}", format_err_chain(&e)))?;
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析网盘目录响应失败: {e}"))?;
+
+    let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if errno == -9 {
+        return Ok(Vec::new());
+    }
+    if errno != 0 {
+        return Err(format!("查询网盘目录返回错误 (errno={errno}): {json}"));
+    }
+
+    let items = json
+        .get("list")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(RemoteFileItem {
+                        fs_id: item.get("fs_id")?.as_u64()?,
+                        path: item.get("path")?.as_str()?.to_string(),
+                        server_filename: item.get("server_filename")?.as_str()?.to_string(),
+                        size: item.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                        isdir: item.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        server_mtime: item
+                            .get("server_mtime")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(items)
+}
+
+/// 删除百度网盘指定文件或目录
+pub async fn delete_remote_file(
+    path: &str,
+    cfg: &BaiduConfig,
+    state: &AppState,
+) -> Result<(), String> {
+    let token = get_valid_token(cfg, state).await?;
+    let filelist = serde_json::to_string(&[path]).unwrap_or_else(|_| "[]".into());
+
+    let resp = state
+        .direct_client
+        .post("https://pan.baidu.com/rest/2.0/xpan/file")
+        .query(&[
+            ("method", "filemanager"),
+            ("opera", "delete"),
+            ("access_token", &token.access_token),
+        ])
+        .form(&[("async", "0"), ("filelist", &filelist)])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("删除网盘文件请求失败: {}", format_err_chain(&e)))?;
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析删除响应失败: {e}"))?;
+
+    let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if errno == 0 {
+        info!("已删除百度网盘路径: {path}");
+        Ok(())
+    } else {
+        Err(format!("删除网盘文件失败 (errno={errno}): {json}"))
+    }
 }
 
 #[cfg(test)]

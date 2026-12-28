@@ -14,6 +14,7 @@ export interface BackupTask {
   type: 'local_path' | 'remote_scp' | 'shell_command';
   output_name: string;
   source_path?: string;
+  exclude_patterns?: string[];
   host?: string;
   port?: number;
   user?: string;
@@ -28,6 +29,16 @@ export interface BaiduConfig {
   redirect_uri: string;
   remote_base_path: string;
   overwrite: boolean;
+  archive_by_date: boolean;
+}
+
+export interface RemoteFileItem {
+  fs_id: number;
+  path: string;
+  server_filename: string;
+  size: number;
+  isdir: number;
+  server_mtime: number;
 }
 
 export interface BaiduStatus {

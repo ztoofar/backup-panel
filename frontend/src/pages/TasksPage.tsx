@@ -14,9 +14,9 @@ import {
   Table,
   Tag,
 } from 'antd';
-import { DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
+import { DeleteOutlined, EditOutlined, ExperimentOutlined, PlusOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
-import type { BackupTask } from '../types';
+import type { BackupTask, TaskResult } from '../types';
 
 interface Props {
   tasks: BackupTask[];
@@ -28,20 +28,46 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<BackupTask | null>(null);
   const [saving, setSaving] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
   const [form] = Form.useForm();
   const taskType = Form.useWatch('type', form) || 'local_path';
 
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ type: 'local_path', enabled: true, port: 22, user: 'root' });
+    form.setFieldsValue({ type: 'local_path', enabled: true, port: 22, user: 'root', exclude_text: '' });
     setModalOpen(true);
   };
 
   const openEdit = (record: BackupTask) => {
     setEditing(record);
-    form.setFieldsValue(record);
+    form.setFieldsValue({
+      ...record,
+      exclude_text: (record.exclude_patterns || []).join(', '),
+    });
     setModalOpen(true);
+  };
+
+  const handleTestTask = async (record: BackupTask) => {
+    setTestingId(record.id);
+    const hide = message.loading(`正在测试任务「${record.name}」...`, 0);
+    try {
+      const res = await apiRequest<{ ok: boolean; result: TaskResult }>(`/api/tasks/${record.id}/test`, {
+        method: 'POST',
+      });
+      hide();
+      if (res.ok) {
+        message.success(`测试成功 (${res.result.duration_ms}ms)：${res.result.message}`);
+      } else {
+        message.error(`测试失败 (${res.result.duration_ms}ms)：${res.result.message}`);
+      }
+      onRefresh();
+    } catch (e) {
+      hide();
+      message.error(e instanceof Error ? e.message : '测试执行失败');
+    } finally {
+      setTestingId(null);
+    }
   };
 
   const toggleEnabled = async (record: BackupTask, checked: boolean) => {
@@ -80,6 +106,11 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
       };
       if (values.type === 'local_path') {
         payload.source_path = values.source_path || '';
+        const rawExclude = String(values.exclude_text || '');
+        payload.exclude_patterns = rawExclude
+          .split(/[,\n]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
       } else if (values.type === 'remote_scp') {
         payload.host = values.host || '';
         payload.port = Number(values.port) || 22;
@@ -156,9 +187,13 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
             {
               title: '配置详情',
               render: (_, r) => {
+                const excludeHint =
+                  r.type === 'local_path' && r.exclude_patterns && r.exclude_patterns.length > 0
+                    ? ` [排除: ${r.exclude_patterns.join(', ')}]`
+                    : '';
                 const detail =
                   r.type === 'local_path'
-                    ? `${r.source_path} → ${r.output_name}`
+                    ? `${r.source_path} → ${r.output_name}${excludeHint}`
                     : r.type === 'remote_scp'
                       ? `${r.user}@${r.host}:${r.port} ${r.remote_path} → ${r.output_name}`
                       : `${r.command} → ${r.output_name}`;
@@ -167,9 +202,17 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
             },
             {
               title: '操作',
-              width: 150,
+              width: 210,
               render: (_, r) => (
                 <Space>
+                  <Button
+                    size="small"
+                    icon={<ExperimentOutlined />}
+                    loading={testingId === r.id}
+                    onClick={() => void handleTestTask(r)}
+                  >
+                    测试
+                  </Button>
                   <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>
                     编辑
                   </Button>
@@ -210,9 +253,17 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
           </Form.Item>
 
           {taskType === 'local_path' && (
-            <Form.Item name="source_path" label="本地源目录或文件路径" rules={[{ required: true, message: '请输入源路径' }]}>
-              <Input placeholder="例如：/docker-compose 或 /usr/local/etc/xray/config.json" />
-            </Form.Item>
+            <>
+              <Form.Item name="source_path" label="本地源目录或文件路径" rules={[{ required: true, message: '请输入源路径' }]}>
+                <Input placeholder="例如：/docker-compose 或 /usr/local/etc/xray/config.json" />
+              </Form.Item>
+              <Form.Item
+                name="exclude_text"
+                label="排除规则（可选，逗号分隔，打包目录时跳过匹配文件/目录）"
+              >
+                <Input placeholder="例如：*.log, node_modules, cache, tmp" />
+              </Form.Item>
+            </>
           )}
 
           {taskType === 'remote_scp' && (

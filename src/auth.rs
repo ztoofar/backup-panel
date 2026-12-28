@@ -61,6 +61,53 @@ impl SessionStore {
     }
 }
 
+#[derive(Default)]
+pub struct LoginRateLimiter {
+    attempts: RwLock<HashMap<String, (u32, Option<DateTime<Utc>>)>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn check_allowed(&self, key: &str) -> Result<(), i64> {
+        let map = self.attempts.read().await;
+        if let Some((_, Some(locked_until))) = map.get(key) {
+            let remaining = (*locked_until - Utc::now()).num_seconds();
+            if remaining > 0 {
+                return Err(remaining);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn record_failure(&self, key: &str) -> Option<i64> {
+        let mut map = self.attempts.write().await;
+        let now = Utc::now();
+        let entry = map.entry(key.to_string()).or_insert((0, None));
+        if let Some(until) = entry.1 {
+            if until <= now {
+                entry.0 = 0;
+                entry.1 = None;
+            }
+        }
+        entry.0 += 1;
+        if entry.0 >= 5 {
+            let until = now + Duration::minutes(5);
+            entry.1 = Some(until);
+            Some(300)
+        } else {
+            None
+        }
+    }
+
+    pub async fn record_success(&self, key: &str) {
+        let mut map = self.attempts.write().await;
+        map.remove(key);
+    }
+}
+
 pub fn extract_session_token(cookie_header: Option<&str>) -> Option<String> {
     let raw = cookie_header?;
     for part in raw.split(';') {
