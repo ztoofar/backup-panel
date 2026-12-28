@@ -29,6 +29,7 @@ export default function SchedulePage({ data, onRefresh }: Props) {
       cron_expr: data.schedule.cron_expr,
       enabled: data.schedule.enabled,
       auto_upload_baidu: data.schedule.auto_upload_baidu,
+      delete_after_upload: data.schedule.delete_after_upload ?? true,
     });
     wechatForm.setFieldsValue({
       enabled: data.wechat.enabled,
@@ -112,6 +113,13 @@ export default function SchedulePage({ data, onRefresh }: Props) {
             <Switch />
           </Form.Item>
           <Form.Item name="auto_upload_baidu" label="备份完成后自动上传百度网盘" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+          <Form.Item
+            name="delete_after_upload"
+            label="上传百度网盘成功后自动删除本地备份文件（上传失败的文件会保留）"
+            valuePropName="checked"
+          >
             <Switch />
           </Form.Item>
           <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={savingSched}>

@@ -39,6 +39,13 @@ pub struct ScheduleConfig {
     pub cron_expr: String,
     /// 备份完成后自动上传到百度网盘
     pub auto_upload_baidu: bool,
+    /// 上传百度网盘成功后自动删除本地备份文件（仅删除上传成功的文件）
+    #[serde(default = "default_delete_after_upload")]
+    pub delete_after_upload: bool,
+}
+
+fn default_delete_after_upload() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +205,7 @@ impl AppConfig {
                 enabled: false,
                 cron_expr: "0 3 * * *".into(),
                 auto_upload_baidu: true,
+                delete_after_upload: true,
             },
             tasks: vec![
                 BackupTask {

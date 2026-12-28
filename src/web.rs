@@ -396,6 +396,8 @@ struct UpdateScheduleReq {
     enabled: bool,
     cron_expr: String,
     auto_upload_baidu: bool,
+    #[serde(default = "default_true")]
+    delete_after_upload: bool,
 }
 
 async fn update_schedule(
@@ -419,6 +421,7 @@ async fn update_schedule(
     cfg.schedule.enabled = req.enabled;
     cfg.schedule.cron_expr = req.cron_expr.trim().to_string();
     cfg.schedule.auto_upload_baidu = req.auto_upload_baidu;
+    cfg.schedule.delete_after_upload = req.delete_after_upload;
 
     state
         .store

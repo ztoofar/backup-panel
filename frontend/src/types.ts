@@ -4,6 +4,7 @@ export interface ScheduleConfig {
   enabled: boolean;
   cron_expr: string;
   auto_upload_baidu: boolean;
+  delete_after_upload: boolean;
 }
 
 export interface BackupTask {

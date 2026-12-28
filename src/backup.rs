@@ -254,7 +254,24 @@ pub async fn run_backup_job(
             )
             .await
             {
-                Ok(results) => {
+                Ok(mut results) => {
+                    let mut deleted_count = 0usize;
+                    if cfg.schedule.delete_after_upload {
+                        for r in results.iter_mut().filter(|r| r.success) {
+                            match tokio::fs::remove_file(&r.local_path).await {
+                                Ok(()) => {
+                                    deleted_count += 1;
+                                    r.message = "上传成功（已自动删除本地文件）".into();
+                                    info!("已自动删除本地备份文件: {}", r.local_path);
+                                }
+                                Err(e) => {
+                                    r.message = format!("上传成功，但删除本地文件失败: {e}");
+                                    error!("删除本地备份文件失败 ({}): {e}", r.local_path);
+                                }
+                            }
+                        }
+                    }
+
                     let ok_list: Vec<String> = results
                         .iter()
                         .filter(|r| r.success)
@@ -263,13 +280,20 @@ pub async fn run_backup_job(
                     upload_fail_count = results.iter().filter(|r| !r.success).count();
                     record.upload_results = results;
 
+                    let del_hint = if cfg.schedule.delete_after_upload && deleted_count > 0 {
+                        format!("\n（已自动清理 {deleted_count} 个本地备份文件）")
+                    } else {
+                        String::new()
+                    };
+
                     let upload_notice = if !ok_list.is_empty() && upload_fail_count == 0 {
-                        format!("✅ 所有文件已成功上传到百度网盘：\n{}", ok_list.join("\n"))
+                        format!("✅ 所有文件已成功上传到百度网盘：\n{}{}", ok_list.join("\n"), del_hint)
                     } else if !ok_list.is_empty() {
                         format!(
-                            "⚠ 百度网盘部分文件上传成功：{} 成功，{} 失败",
+                            "⚠ 百度网盘部分文件上传成功：{} 成功，{} 失败{}",
                             ok_list.len(),
-                            upload_fail_count
+                            upload_fail_count,
+                            del_hint
                         )
                     } else if upload_fail_count > 0 {
                         "❌ 所有文件上传百度网盘失败，请登录面板查看详情。".into()
@@ -358,7 +382,23 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
         )
         .await
         {
-            Ok(results) => {
+            Ok(mut results) => {
+                let mut deleted_count = 0usize;
+                if cfg.schedule.delete_after_upload {
+                    for r in results.iter_mut().filter(|r| r.success) {
+                        match tokio::fs::remove_file(&r.local_path).await {
+                            Ok(()) => {
+                                deleted_count += 1;
+                                r.message = "上传成功（已自动删除本地文件）".into();
+                                info!("已自动删除本地备份文件: {}", r.local_path);
+                            }
+                            Err(e) => {
+                                r.message = format!("上传成功，但删除本地文件失败: {e}");
+                                error!("删除本地备份文件失败 ({}): {e}", r.local_path);
+                            }
+                        }
+                    }
+                }
                 let ok_count = results.iter().filter(|r| r.success).count();
                 let fail_count = results.len() - ok_count;
                 record.upload_results = results;
@@ -369,7 +409,14 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
                 } else {
                     "failed".into()
                 };
-                record.summary = format!("网盘上传 {ok_count}/{} 成功", ok_count + fail_count);
+                record.summary = if deleted_count > 0 {
+                    format!(
+                        "网盘上传 {ok_count}/{} 成功（已清理 {deleted_count} 个本地文件）",
+                        ok_count + fail_count
+                    )
+                } else {
+                    format!("网盘上传 {ok_count}/{} 成功", ok_count + fail_count)
+                };
             }
             Err(e) => {
                 record.status = "failed".into();
