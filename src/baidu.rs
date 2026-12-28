@@ -5,11 +5,13 @@ use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 use walkdir::WalkDir;
 
 use crate::config::{BaiduConfig, BaiduToken, DataStore, UploadFileResult};
+use crate::state::{AppState, UploadProgress};
 
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB 分片
 
@@ -372,19 +374,96 @@ pub fn normalize_remote_path(base_path: &str, rel_path: &str) -> String {
     }
 }
 
-/// 流式分片上传单个文件到百度网盘
+#[derive(Clone)]
+pub struct ProgressTracker {
+    pub state: Arc<AppState>,
+    pub upload_id: String,
+    pub file_index: usize,
+    pub total_files: usize,
+}
+
+impl ProgressTracker {
+    async fn update(
+        &self,
+        file_name: &str,
+        remote_path: &str,
+        phase: &str,
+        uploaded_parts: usize,
+        total_parts: usize,
+        uploaded_bytes: u64,
+        total_bytes: u64,
+        percent: u8,
+        message: impl Into<String>,
+    ) {
+        self.state
+            .set_upload_progress(UploadProgress {
+                id: self.upload_id.clone(),
+                file_name: file_name.to_string(),
+                remote_path: remote_path.to_string(),
+                phase: phase.to_string(),
+                current_file_index: self.file_index,
+                total_files: self.total_files,
+                uploaded_parts,
+                total_parts,
+                uploaded_bytes,
+                total_bytes,
+                percent,
+                message: message.into(),
+            })
+            .await;
+    }
+}
+
+/// 流式分片上传单个文件到百度网盘（支持实时进度回报）
 pub async fn upload_single_file(
     local_path: &Path,
     remote_path: &str,
     cfg: &BaiduConfig,
     store: &DataStore,
+    tracker: Option<&ProgressTracker>,
 ) -> Result<(), String> {
+    let file_name = local_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| remote_path.to_string());
+
+    if let Some(t) = tracker {
+        t.update(
+            &file_name,
+            remote_path,
+            "hashing",
+            0,
+            0,
+            0,
+            0,
+            5,
+            "正在校验 Token 并计算分片 MD5...",
+        )
+        .await;
+    }
+
     let token = get_valid_token(cfg, store).await?;
     let local_owned = local_path.to_path_buf();
 
     let (size, block_list) = tokio::task::spawn_blocking(move || scan_file_chunks_md5(&local_owned))
         .await
         .map_err(|e| format!("扫描文件任务异常: {e}"))??;
+
+    let total_parts = block_list.len();
+    if let Some(t) = tracker {
+        t.update(
+            &file_name,
+            remote_path,
+            "uploading",
+            0,
+            total_parts,
+            0,
+            size,
+            10,
+            format!("正在预创建文件（共 {total_parts} 个分片）..."),
+        )
+        .await;
+    }
 
     let client = build_direct_client();
     let uploadid = precreate(
@@ -397,14 +476,16 @@ pub async fn upload_single_file(
     )
     .await?;
 
-    let total_parts = block_list.len();
     let mut failed_parts = Vec::new();
+    let mut done_parts = 0usize;
+    let mut done_bytes = 0u64;
 
     for part_idx in 0..total_parts {
         let p = local_path.to_path_buf();
         let chunk = tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx))
             .await
             .map_err(|e| format!("读取分片任务异常: {e}"))??;
+        let chunk_len = chunk.len() as u64;
 
         info!("正在上传 {remote_path} 分片 {}/{total_parts}", part_idx + 1);
         if let Err(e) = upload_part(
@@ -419,6 +500,24 @@ pub async fn upload_single_file(
         {
             error!("{e}");
             failed_parts.push(part_idx);
+        } else {
+            done_parts += 1;
+            done_bytes = (done_bytes + chunk_len).min(size);
+            if let Some(t) = tracker {
+                let pct = 10 + ((done_parts * 85) / total_parts.max(1)) as u8;
+                t.update(
+                    &file_name,
+                    remote_path,
+                    "uploading",
+                    done_parts,
+                    total_parts,
+                    done_bytes,
+                    size,
+                    pct.min(95),
+                    format!("分片上传中 {done_parts}/{total_parts}"),
+                )
+                .await;
+            }
         }
     }
 
@@ -434,6 +533,7 @@ pub async fn upload_single_file(
             let chunk = tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx))
                 .await
                 .map_err(|e| format!("补传读取分片失败: {e}"))??;
+            let chunk_len = chunk.len() as u64;
 
             if upload_part(
                 &client,
@@ -447,11 +547,29 @@ pub async fn upload_single_file(
             .is_err()
             {
                 still_failed.push(part_idx);
+            } else {
+                done_parts += 1;
+                done_bytes = (done_bytes + chunk_len).min(size);
             }
         }
         if !still_failed.is_empty() {
             return Err(format!("分片 {:?} 补传后仍失败", still_failed));
         }
+    }
+
+    if let Some(t) = tracker {
+        t.update(
+            &file_name,
+            remote_path,
+            "creating",
+            total_parts,
+            total_parts,
+            size,
+            size,
+            98,
+            "正在合并分片文件...",
+        )
+        .await;
     }
 
     create_file(
@@ -474,6 +592,7 @@ pub async fn upload_directory(
     local_dir: &Path,
     cfg: &BaiduConfig,
     store: &DataStore,
+    progress_ctx: Option<(Arc<AppState>, String)>,
 ) -> Result<Vec<UploadFileResult>, String> {
     if !local_dir.exists() {
         return Err(format!("本地备份目录不存在: {}", local_dir.display()));
@@ -482,12 +601,17 @@ pub async fn upload_directory(
     // 提前校验一次 Token，避免每个文件都报同样错误
     let _ = get_valid_token(cfg, store).await?;
 
+    let files: Vec<std::path::PathBuf> = WalkDir::new(local_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect();
+
+    let total_files = files.len();
     let mut results = Vec::new();
-    for entry in WalkDir::new(local_dir).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
+
+    for (idx, path) in files.iter().enumerate() {
         let rel = path
             .strip_prefix(local_dir)
             .unwrap_or(path)
@@ -495,7 +619,14 @@ pub async fn upload_directory(
             .to_string();
         let remote_path = normalize_remote_path(&cfg.remote_base_path, &rel);
 
-        match upload_single_file(path, &remote_path, cfg, store).await {
+        let tracker = progress_ctx.as_ref().map(|(st, uid)| ProgressTracker {
+            state: st.clone(),
+            upload_id: uid.clone(),
+            file_index: idx + 1,
+            total_files,
+        });
+
+        match upload_single_file(path, &remote_path, cfg, store, tracker.as_ref()).await {
             Ok(()) => results.push(UploadFileResult {
                 local_path: path.display().to_string(),
                 remote_path,
@@ -509,6 +640,26 @@ pub async fn upload_directory(
                 message: e,
             }),
         }
+    }
+
+    if let Some((st, uid)) = progress_ctx {
+        let ok = results.iter().filter(|r| r.success).count();
+        let all_ok = ok == results.len();
+        st.set_upload_progress(UploadProgress {
+            id: uid,
+            file_name: local_dir.display().to_string(),
+            remote_path: cfg.remote_base_path.clone(),
+            phase: if all_ok { "done".into() } else { "error".into() },
+            current_file_index: total_files,
+            total_files,
+            uploaded_parts: 0,
+            total_parts: 0,
+            uploaded_bytes: 0,
+            total_bytes: 0,
+            percent: 100,
+            message: format!("目录上传完成：{ok}/{total_files} 成功"),
+        })
+        .await;
     }
 
     Ok(results)

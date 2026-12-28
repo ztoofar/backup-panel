@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -6,6 +8,23 @@ use crate::auth::SessionStore;
 use crate::config::{AppConfig, DataStore, RunRecord};
 use crate::logger::LogManager;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadProgress {
+    pub id: String,
+    pub file_name: String,
+    pub remote_path: String,
+    /// "receiving" | "hashing" | "uploading" | "creating" | "done" | "error"
+    pub phase: String,
+    pub current_file_index: usize,
+    pub total_files: usize,
+    pub uploaded_parts: usize,
+    pub total_parts: usize,
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub message: String,
+}
+
 pub struct AppState {
     pub store: DataStore,
     pub config: RwLock<AppConfig>,
@@ -13,6 +32,8 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub is_running: AtomicBool,
     pub logger: LogManager,
+    pub upload_progress: RwLock<HashMap<String, UploadProgress>>,
+    pub active_upload_id: RwLock<Option<String>>,
 }
 
 impl AppState {
@@ -29,6 +50,8 @@ impl AppState {
             sessions: SessionStore::new(),
             is_running: AtomicBool::new(false),
             logger,
+            upload_progress: RwLock::new(HashMap::new()),
+            active_upload_id: RwLock::new(None),
         })
     }
 
@@ -43,5 +66,34 @@ impl AppState {
             }
         }
         let _ = self.store.save_history(&hist);
+    }
+
+    pub async fn set_upload_progress(&self, progress: UploadProgress) {
+        let id = progress.id.clone();
+        let finished = progress.phase == "done" || progress.phase == "error";
+        {
+            let mut map = self.upload_progress.write().await;
+            if map.len() > 50 {
+                map.retain(|_, v| v.phase != "done" && v.phase != "error");
+            }
+            map.insert(id.clone(), progress);
+        }
+        let mut active = self.active_upload_id.write().await;
+        if finished {
+            if active.as_deref() == Some(id.as_str()) {
+                *active = None;
+            }
+        } else {
+            *active = Some(id);
+        }
+    }
+
+    pub async fn get_upload_progress(&self, id: &str) -> Option<UploadProgress> {
+        self.upload_progress.read().await.get(id).cloned()
+    }
+
+    pub async fn get_active_upload(&self) -> Option<UploadProgress> {
+        let id = self.active_upload_id.read().await.clone()?;
+        self.get_upload_progress(&id).await
     }
 }

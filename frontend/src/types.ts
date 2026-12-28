@@ -83,9 +83,26 @@ export interface RunRecord {
   summary: string;
 }
 
+export interface UploadProgress {
+  id: string;
+  file_name: string;
+  remote_path: string;
+  phase: 'receiving' | 'hashing' | 'uploading' | 'creating' | 'done' | 'error';
+  current_file_index: number;
+  total_files: number;
+  uploaded_parts: number;
+  total_parts: number;
+  uploaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface DashboardData {
   version: string;
+  listen_addr: string;
   is_running: boolean;
+  active_upload: UploadProgress | null;
   next_run: string | null;
   backup_dir: string;
   schedule: ScheduleConfig;

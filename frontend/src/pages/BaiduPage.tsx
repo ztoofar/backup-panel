@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -7,6 +7,7 @@ import {
   Divider,
   Form,
   Input,
+  Progress,
   Row,
   Space,
   Switch,
@@ -21,12 +22,18 @@ import {
   LinkOutlined,
   SaveOutlined,
 } from '@ant-design/icons';
-import { apiRequest } from '../api/client';
-import type { DashboardData } from '../types';
+import { apiRequest, formatBytes } from '../api/client';
+import type { DashboardData, UploadProgress } from '../types';
 
 interface Props {
   data: DashboardData;
   onRefresh: () => void;
+}
+
+function genUploadId(): string {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `u_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export default function BaiduPage({ data, onRefresh }: Props) {
@@ -36,16 +43,31 @@ export default function BaiduPage({ data, onRefresh }: Props) {
   const [authCode, setAuthCode] = useState('');
   const [submittingCode, setSubmittingCode] = useState(false);
 
+  // 方式 A：浏览器上传双阶段进度（浏览器->服务器 + 服务器->百度网盘）
   const [browserSubdir, setBrowserSubdir] = useState('');
   const [uploadingBrowser, setUploadingBrowser] = useState(false);
+  const [browserStage1Pct, setBrowserStage1Pct] = useState(0);
+  const [browserStage1Text, setBrowserStage1Text] = useState('');
+  const [browserCloudProgress, setBrowserCloudProgress] = useState<UploadProgress | null>(null);
+  const browserPollRef = useRef<number | null>(null);
 
+  // 方式 B：服务器本地路径上传进度
   const [serverLocalPath, setServerLocalPath] = useState('');
   const [serverSubdir, setServerSubdir] = useState('');
   const [uploadingServer, setUploadingServer] = useState(false);
+  const [serverProgress, setServerProgress] = useState<UploadProgress | null>(null);
+  const serverPollRef = useRef<number | null>(null);
 
   useEffect(() => {
     form.setFieldsValue(data.baidu);
   }, [data.baidu, form]);
+
+  useEffect(() => {
+    return () => {
+      if (browserPollRef.current) window.clearInterval(browserPollRef.current);
+      if (serverPollRef.current) window.clearInterval(serverPollRef.current);
+    };
+  }, []);
 
   const saveConfig = async (values: Record<string, unknown>) => {
     setSaving(true);
@@ -96,12 +118,134 @@ export default function BaiduPage({ data, onRefresh }: Props) {
     }
   };
 
+  const uploadViaXhr = (file: File, subdir: string) => {
+    return new Promise<{ message?: string }>((resolve, reject) => {
+      const uploadId = genUploadId();
+      setBrowserStage1Pct(0);
+      setBrowserStage1Text(`正在上传至面板服务器：0% (0 / ${formatBytes(file.size)})`);
+      setBrowserCloudProgress(null);
+
+      // 开始轮询服务端到百度网盘的分片上传进度
+      if (browserPollRef.current) window.clearInterval(browserPollRef.current);
+      browserPollRef.current = window.setInterval(async () => {
+        try {
+          const r = await apiRequest<{ progress: UploadProgress | null }>(
+            `/api/baidu/upload-progress/${uploadId}`,
+          );
+          if (r.progress) {
+            setBrowserCloudProgress(r.progress);
+          }
+        } catch {
+          // 忽略轮询瞬时错误
+        }
+      }, 600);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/baidu/upload-file?upload_id=${encodeURIComponent(uploadId)}`);
+      xhr.withCredentials = true;
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          setBrowserStage1Pct(pct);
+          setBrowserStage1Text(
+            pct < 100
+              ? `1/2 上传至面板服务器：${pct}% (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`
+              : `1/2 已传至面板服务器 (${formatBytes(ev.total)})，正在分片上传到百度网盘...`,
+          );
+        }
+      };
+
+      xhr.onload = () => {
+        if (browserPollRef.current) {
+          window.clearInterval(browserPollRef.current);
+          browserPollRef.current = null;
+        }
+        let body: { message?: string; error?: string } = {};
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          setBrowserStage1Pct(100);
+          setBrowserCloudProgress((prev) =>
+            prev
+              ? { ...prev, phase: 'done', percent: 100, message: body.message || '上传成功' }
+              : {
+                  id: uploadId,
+                  file_name: file.name,
+                  remote_path: '',
+                  phase: 'done',
+                  current_file_index: 1,
+                  total_files: 1,
+                  uploaded_parts: 1,
+                  total_parts: 1,
+                  uploaded_bytes: file.size,
+                  total_bytes: file.size,
+                  percent: 100,
+                  message: body.message || '上传成功',
+                },
+          );
+          resolve(body);
+        } else {
+          const errMsg = body.error || `上传失败 (${xhr.status})`;
+          setBrowserCloudProgress((prev) =>
+            prev ? { ...prev, phase: 'error', message: errMsg } : null,
+          );
+          reject(new Error(errMsg));
+        }
+      };
+
+      xhr.onerror = () => {
+        if (browserPollRef.current) {
+          window.clearInterval(browserPollRef.current);
+          browserPollRef.current = null;
+        }
+        reject(new Error('网络错误，上传中断'));
+      };
+
+      const fd = new FormData();
+      fd.append('remote_subdir', subdir);
+      fd.append('file', file);
+      xhr.send(fd);
+    });
+  };
+
   const handleServerPathUpload = async () => {
     if (!serverLocalPath.trim()) {
       message.warning('请输入服务器本地文件或目录路径');
       return;
     }
+    const uploadId = genUploadId();
     setUploadingServer(true);
+    setServerProgress({
+      id: uploadId,
+      file_name: serverLocalPath.trim(),
+      remote_path: '',
+      phase: 'hashing',
+      current_file_index: 1,
+      total_files: 1,
+      uploaded_parts: 0,
+      total_parts: 0,
+      uploaded_bytes: 0,
+      total_bytes: 0,
+      percent: 5,
+      message: '准备上传...',
+    });
+
+    if (serverPollRef.current) window.clearInterval(serverPollRef.current);
+    serverPollRef.current = window.setInterval(async () => {
+      try {
+        const r = await apiRequest<{ progress: UploadProgress | null }>(
+          `/api/baidu/upload-progress/${uploadId}`,
+        );
+        if (r.progress) setServerProgress(r.progress);
+      } catch {
+        // ignore
+      }
+    }, 600);
+
     try {
       const res = await apiRequest<{ message?: string }>('/api/baidu/upload-local-path', {
         method: 'POST',
@@ -109,12 +253,22 @@ export default function BaiduPage({ data, onRefresh }: Props) {
         body: JSON.stringify({
           local_path: serverLocalPath.trim(),
           remote_subdir: serverSubdir.trim() || undefined,
+          upload_id: uploadId,
         }),
       });
+      setServerProgress((prev) =>
+        prev ? { ...prev, phase: 'done', percent: 100, message: res.message || '上传完成' } : null,
+      );
       message.success(res.message || '上传完成');
     } catch (e) {
-      message.error(e instanceof Error ? e.message : '上传失败');
+      const errMsg = e instanceof Error ? e.message : '上传失败';
+      setServerProgress((prev) => (prev ? { ...prev, phase: 'error', message: errMsg } : null));
+      message.error(errMsg);
     } finally {
+      if (serverPollRef.current) {
+        window.clearInterval(serverPollRef.current);
+        serverPollRef.current = null;
+      }
       setUploadingServer(false);
     }
   };
@@ -217,13 +371,7 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                 customRequest={async ({ file, onSuccess, onError }) => {
                   setUploadingBrowser(true);
                   try {
-                    const fd = new FormData();
-                    fd.append('remote_subdir', browserSubdir);
-                    fd.append('file', file as Blob);
-                    const res = await apiRequest<{ message?: string }>('/api/baidu/upload-file', {
-                      method: 'POST',
-                      body: fd,
-                    });
+                    const res = await uploadViaXhr(file as File, browserSubdir);
                     message.success(res.message || '上传成功');
                     onSuccess?.(res);
                   } catch (e) {
@@ -239,10 +387,45 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                   <InboxOutlined />
                 </p>
                 <p className="ant-upload-text">
-                  {uploadingBrowser ? '正在分片上传到百度网盘...' : '点击或拖拽文件到此区域上传'}
+                  {uploadingBrowser ? '正在上传中，请勿关闭页面...' : '点击或拖拽文件到此区域上传'}
                 </p>
-                <p className="ant-upload-hint">后端自动按 4MB 流式分片上传并校验 MD5</p>
+                <p className="ant-upload-hint">支持实时显示传输进度与 4MB 分片上传进度</p>
               </Upload.Dragger>
+
+              {(uploadingBrowser || browserStage1Text) && (
+                <div style={{ paddingTop: 4 }}>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {browserStage1Text}
+                  </Typography.Text>
+                  <Progress
+                    percent={browserStage1Pct}
+                    size="small"
+                    status={browserStage1Pct < 100 && uploadingBrowser ? 'active' : 'normal'}
+                  />
+                </div>
+              )}
+
+              {browserCloudProgress && browserCloudProgress.phase !== 'receiving' && (
+                <div>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    2/2 百度网盘分片上传：{browserCloudProgress.message}
+                    {browserCloudProgress.total_bytes > 0
+                      ? ` (${formatBytes(browserCloudProgress.uploaded_bytes)} / ${formatBytes(browserCloudProgress.total_bytes)})`
+                      : ''}
+                  </Typography.Text>
+                  <Progress
+                    percent={browserCloudProgress.percent}
+                    size="small"
+                    status={
+                      browserCloudProgress.phase === 'error'
+                        ? 'exception'
+                        : browserCloudProgress.phase === 'done'
+                          ? 'success'
+                          : 'active'
+                    }
+                  />
+                </div>
+              )}
             </Space>
           </Card>
         </Col>
@@ -270,6 +453,28 @@ export default function BaiduPage({ data, onRefresh }: Props) {
               >
                 立即上传到百度网盘
               </Button>
+
+              {serverProgress && (
+                <div style={{ paddingTop: 6 }}>
+                  <Typography.Text className="mono" style={{ display: 'block', marginBottom: 4 }}>
+                    {serverProgress.total_files > 1
+                      ? `[${serverProgress.current_file_index}/${serverProgress.total_files}] `
+                      : ''}
+                    {serverProgress.file_name} — {serverProgress.message}
+                  </Typography.Text>
+                  <Progress
+                    percent={serverProgress.percent}
+                    size="small"
+                    status={
+                      serverProgress.phase === 'error'
+                        ? 'exception'
+                        : serverProgress.phase === 'done'
+                          ? 'success'
+                          : 'active'
+                    }
+                  />
+                </div>
+              )}
             </Space>
           </Card>
         </Col>

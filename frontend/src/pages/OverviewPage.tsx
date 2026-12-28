@@ -1,4 +1,4 @@
-import { Button, Card, Col, Collapse, Row, Space, Statistic, Table, Tag, Typography, message } from 'antd';
+import { Button, Card, Col, Collapse, Progress, Row, Space, Statistic, Table, Tag, Typography, message } from 'antd';
 import {
   CloudUploadOutlined,
   PlayCircleOutlined,
@@ -138,6 +138,19 @@ export default function OverviewPage({ data, onRefresh }: Props) {
             仅上传备份目录到网盘
           </Button>
         </Space>
+        {data.active_upload && (
+          <div style={{ marginTop: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+              <Typography.Text className="mono">
+                正在上传 ({data.active_upload.current_file_index}/{data.active_upload.total_files})：{data.active_upload.file_name}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {data.active_upload.message}
+              </Typography.Text>
+            </div>
+            <Progress percent={data.active_upload.percent} status="active" />
+          </div>
+        )}
       </Card>
 
       <Card className="scifi-card" title={`当前备份目录文件 (${data.backup_files.length})`}>

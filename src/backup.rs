@@ -245,7 +245,15 @@ pub async fn run_backup_job(
             record.summary = "正在上传备份目录到百度网盘...".into();
             state.upsert_record(record.clone()).await;
 
-            match baidu::upload_directory(&backup_dir, &cfg.baidu, &state.store).await {
+            let uid = record.id.clone();
+            match baidu::upload_directory(
+                &backup_dir,
+                &cfg.baidu,
+                &state.store,
+                Some((state.clone(), uid)),
+            )
+            .await
+            {
                 Ok(results) => {
                     let ok_list: Vec<String> = results
                         .iter()
@@ -341,7 +349,15 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
         };
         state.upsert_record(record.clone()).await;
 
-        match baidu::upload_directory(&backup_dir, &cfg.baidu, &state.store).await {
+        let uid = record.id.clone();
+        match baidu::upload_directory(
+            &backup_dir,
+            &cfg.baidu,
+            &state.store,
+            Some((state.clone(), uid)),
+        )
+        .await
+        {
             Ok(results) => {
                 let ok_count = results.iter().filter(|r| r.success).count();
                 let fail_count = results.len() - ok_count;

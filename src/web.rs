@@ -18,10 +18,10 @@ use uuid::Uuid;
 
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
 use crate::backup;
-use crate::baidu;
+use crate::baidu::{self, ProgressTracker};
 use crate::config::{BackupTask, BackupTaskKind, BaiduConfig, UpdateConfig, WechatConfig};
 use crate::scheduler;
-use crate::state::AppState;
+use crate::state::{AppState, UploadProgress};
 use crate::updater;
 use crate::wechat;
 
@@ -49,6 +49,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/baidu/auth-url", get(get_baidu_auth_url))
         .route("/api/baidu/authorize", post(authorize_baidu))
         .route("/api/baidu/upload-local-path", post(upload_local_path))
+        .route("/api/baidu/upload-progress/{id}", get(get_upload_progress))
         .route(
             "/api/baidu/upload-file",
             post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)), // 允许最大 1GB 网页直传
@@ -57,8 +58,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/run/backup", post(trigger_backup))
         .route("/api/run/upload-backup-dir", post(trigger_upload_dir))
         .route("/api/history", get(get_history))
-        // 在线更新与代理设置
+        // 在线更新与服务配置
         .route("/api/system/version", get(get_version))
+        .route("/api/system/server", put(update_server_config))
         .route("/api/system/update/config", put(update_updater_config))
         .route("/api/system/update/check", post(check_system_update))
         .route("/api/system/update/apply", post(apply_system_update))
@@ -285,10 +287,13 @@ async fn get_dashboard(
 
     let files = list_backup_files(&cfg.server.backup_dir);
     let baidu_status = baidu::token_status(&state.store);
+    let active_upload = state.get_active_upload().await;
 
     Ok(Json(json!({
         "version": updater::CURRENT_VERSION,
+        "listen_addr": cfg.server.listen_addr,
         "is_running": state.is_running.load(Ordering::SeqCst),
+        "active_upload": active_upload,
         "next_run": next_run,
         "backup_dir": cfg.server.backup_dir,
         "schedule": cfg.schedule,
@@ -523,6 +528,17 @@ async fn authorize_baidu(
 struct UploadLocalPathReq {
     local_path: String,
     remote_subdir: Option<String>,
+    upload_id: Option<String>,
+}
+
+async fn get_upload_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let progress = state.get_upload_progress(&id).await;
+    Ok(Json(json!({ "progress": progress })))
 }
 
 async fn upload_local_path(
@@ -536,6 +552,11 @@ async fn upload_local_path(
     if !local_path.exists() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "服务器本地路径不存在"));
     }
+
+    let upload_id = req
+        .upload_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let mut baidu_cfg = state.config.read().await.baidu.clone();
     if let Some(sub) = req.remote_subdir.as_deref() {
@@ -552,37 +573,106 @@ async fn upload_local_path(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "uploaded_file".into());
         let remote_path = baidu::normalize_remote_path(&baidu_cfg.remote_base_path, &file_name);
-        baidu::upload_single_file(&local_path, &remote_path, &baidu_cfg, &state.store)
-            .await
-            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
-        Ok(Json(json!({
-            "ok": true,
-            "message": format!("文件已上传至 {remote_path}")
-        })))
+        let tracker = ProgressTracker {
+            state: state.clone(),
+            upload_id: upload_id.clone(),
+            file_index: 1,
+            total_files: 1,
+        };
+        let res = baidu::upload_single_file(
+            &local_path,
+            &remote_path,
+            &baidu_cfg,
+            &state.store,
+            Some(&tracker),
+        )
+        .await;
+        match res {
+            Ok(()) => {
+                state
+                    .set_upload_progress(UploadProgress {
+                        id: upload_id.clone(),
+                        file_name,
+                        remote_path: remote_path.clone(),
+                        phase: "done".into(),
+                        current_file_index: 1,
+                        total_files: 1,
+                        uploaded_parts: 1,
+                        total_parts: 1,
+                        uploaded_bytes: 0,
+                        total_bytes: 0,
+                        percent: 100,
+                        message: format!("文件已上传至 {remote_path}"),
+                    })
+                    .await;
+                Ok(Json(json!({
+                    "ok": true,
+                    "upload_id": upload_id,
+                    "message": format!("文件已上传至 {remote_path}")
+                })))
+            }
+            Err(e) => {
+                state
+                    .set_upload_progress(UploadProgress {
+                        id: upload_id,
+                        file_name,
+                        remote_path,
+                        phase: "error".into(),
+                        current_file_index: 1,
+                        total_files: 1,
+                        uploaded_parts: 0,
+                        total_parts: 0,
+                        uploaded_bytes: 0,
+                        total_bytes: 0,
+                        percent: 0,
+                        message: e.clone(),
+                    })
+                    .await;
+                Err(err_resp(StatusCode::BAD_GATEWAY, e))
+            }
+        }
     } else {
-        let results = baidu::upload_directory(&local_path, &baidu_cfg, &state.store)
-            .await
-            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
+        let results = baidu::upload_directory(
+            &local_path,
+            &baidu_cfg,
+            &state.store,
+            Some((state.clone(), upload_id.clone())),
+        )
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
         let ok = results.iter().filter(|r| r.success).count();
         let total = results.len();
         Ok(Json(json!({
             "ok": ok == total,
+            "upload_id": upload_id,
             "message": format!("目录上传完成：{ok}/{total} 成功"),
             "results": results
         })))
     }
 }
 
+#[derive(Deserialize)]
+struct UploadBrowserQuery {
+    upload_id: Option<String>,
+}
+
 async fn upload_browser_file(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<UploadBrowserQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     ensure_auth(&state, &headers).await?;
 
+    let upload_id = query
+        .upload_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
     let mut remote_subdir = String::new();
     let mut temp_file_path: Option<PathBuf> = None;
     let mut original_name = String::new();
+    let mut received_bytes: u64 = 0;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -614,6 +704,23 @@ async fn upload_browser_file(
                 file.write_all(&chunk)
                     .await
                     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("写入临时文件失败: {e}")))?;
+                received_bytes += chunk.len() as u64;
+                state
+                    .set_upload_progress(UploadProgress {
+                        id: upload_id.clone(),
+                        file_name: original_name.clone(),
+                        remote_path: String::new(),
+                        phase: "receiving".into(),
+                        current_file_index: 1,
+                        total_files: 1,
+                        uploaded_parts: 0,
+                        total_parts: 0,
+                        uploaded_bytes: received_bytes,
+                        total_bytes: received_bytes,
+                        percent: 2,
+                        message: format!("服务器正在接收文件 ({received_bytes} 字节)..."),
+                    })
+                    .await;
             }
             file.flush().await.ok();
             temp_file_path = Some(tmp_path);
@@ -632,16 +739,67 @@ async fn upload_browser_file(
     };
     let remote_path = baidu::normalize_remote_path(&base, &original_name);
 
-    let upload_res = baidu::upload_single_file(&tmp_path, &remote_path, &baidu_cfg, &state.store).await;
+    let tracker = ProgressTracker {
+        state: state.clone(),
+        upload_id: upload_id.clone(),
+        file_index: 1,
+        total_files: 1,
+    };
+
+    let upload_res = baidu::upload_single_file(
+        &tmp_path,
+        &remote_path,
+        &baidu_cfg,
+        &state.store,
+        Some(&tracker),
+    )
+    .await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
 
     match upload_res {
-        Ok(()) => Ok(Json(json!({
-            "ok": true,
-            "remote_path": remote_path,
-            "message": format!("已上传至百度网盘: {remote_path}")
-        }))),
-        Err(e) => Err(err_resp(StatusCode::BAD_GATEWAY, e)),
+        Ok(()) => {
+            state
+                .set_upload_progress(UploadProgress {
+                    id: upload_id.clone(),
+                    file_name: original_name,
+                    remote_path: remote_path.clone(),
+                    phase: "done".into(),
+                    current_file_index: 1,
+                    total_files: 1,
+                    uploaded_parts: 1,
+                    total_parts: 1,
+                    uploaded_bytes: received_bytes,
+                    total_bytes: received_bytes,
+                    percent: 100,
+                    message: format!("已上传至百度网盘: {remote_path}"),
+                })
+                .await;
+            Ok(Json(json!({
+                "ok": true,
+                "upload_id": upload_id,
+                "remote_path": remote_path,
+                "message": format!("已上传至百度网盘: {remote_path}")
+            })))
+        }
+        Err(e) => {
+            state
+                .set_upload_progress(UploadProgress {
+                    id: upload_id,
+                    file_name: original_name,
+                    remote_path,
+                    phase: "error".into(),
+                    current_file_index: 1,
+                    total_files: 1,
+                    uploaded_parts: 0,
+                    total_parts: 0,
+                    uploaded_bytes: 0,
+                    total_bytes: received_bytes,
+                    percent: 0,
+                    message: e.clone(),
+                })
+                .await;
+            Err(err_resp(StatusCode::BAD_GATEWAY, e))
+        }
     }
 }
 
@@ -685,6 +843,75 @@ async fn get_history(
 
 async fn get_version() -> Json<Value> {
     Json(json!({ "version": updater::CURRENT_VERSION }))
+}
+
+#[derive(Deserialize)]
+struct UpdateServerReq {
+    host: Option<String>,
+    port: u16,
+    #[serde(default = "default_true")]
+    restart: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn update_server_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateServerReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    if req.port == 0 {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "端口必须在 1 ~ 65535 之间"));
+    }
+
+    let mut cfg = state.config.write().await;
+    let host = req
+        .host
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| {
+            cfg.server
+                .listen_addr
+                .rsplit_once(':')
+                .map(|(h, _)| h.to_string())
+                .unwrap_or_else(|| "0.0.0.0".into())
+        });
+
+    let new_addr = format!("{host}:{}", req.port);
+    if new_addr.parse::<std::net::SocketAddr>().is_err() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("监听地址格式无效: {new_addr}"),
+        ));
+    }
+
+    cfg.server.listen_addr = new_addr.clone();
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(cfg);
+
+    if req.restart {
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            std::process::exit(0);
+        });
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "listen_addr": new_addr,
+        "port": req.port,
+        "message": if req.restart {
+            format!("监听端口已修改为 {}，服务正在重启，请使用新端口访问", req.port)
+        } else {
+            format!("监听端口已保存为 {}，下次重启后生效", req.port)
+        }
+    })))
 }
 
 async fn update_updater_config(

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Col, Form, Input, Modal, Row, Space, message } from 'antd';
-import { CloudDownloadOutlined, LockOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Col, Form, Input, InputNumber, Modal, Row, Space, Typography, message } from 'antd';
+import { ApiOutlined, CloudDownloadOutlined, LockOutlined, SaveOutlined, SyncOutlined } from '@ant-design/icons';
 import { apiRequest } from '../api/client';
 import type { DashboardData, UpdateCheckResult } from '../types';
 
@@ -10,9 +10,22 @@ interface Props {
   onLogout: () => void;
 }
 
+function parseListenAddr(addr: string): { host: string; port: number } {
+  const idx = addr.lastIndexOf(':');
+  if (idx > 0) {
+    const host = addr.slice(0, idx);
+    const port = Number(addr.slice(idx + 1)) || 8080;
+    return { host, port };
+  }
+  return { host: '0.0.0.0', port: 8080 };
+}
+
 export default function SystemPage({ data, onRefresh, onLogout }: Props) {
+  const [serverForm] = Form.useForm();
   const [updForm] = Form.useForm();
   const [pwdForm] = Form.useForm();
+  const [savingServer, setSavingServer] = useState(false);
+  const [newPortUrl, setNewPortUrl] = useState('');
   const [savingUpd, setSavingUpd] = useState(false);
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -20,8 +33,41 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
   const [savingPwd, setSavingPwd] = useState(false);
 
   useEffect(() => {
+    const parsed = parseListenAddr(data.listen_addr || '0.0.0.0:8080');
+    serverForm.setFieldsValue(parsed);
     updForm.setFieldsValue(data.update);
-  }, [data.update, updForm]);
+  }, [data.listen_addr, data.update, serverForm, updForm]);
+
+  const handleSaveServer = (values: { host: string; port: number }) => {
+    Modal.confirm({
+      title: `确认将面板监听端口修改为 ${values.port} 并重启？`,
+      content: '保存后服务将自动重启并使用新端口监听，请确保服务器防火墙/安全组已放行新端口。',
+      onOk: async () => {
+        setSavingServer(true);
+        try {
+          const res = await apiRequest<{ message?: string; port: number }>('/api/system/server', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              host: values.host.trim() || '0.0.0.0',
+              port: Number(values.port),
+              restart: true,
+            }),
+          });
+          const targetUrl = `${window.location.protocol}//${window.location.hostname}:${res.port}`;
+          setNewPortUrl(targetUrl);
+          message.success(res.message || '端口已修改，服务正在重启...');
+          setTimeout(() => {
+            window.location.href = targetUrl;
+          }, 3500);
+        } catch (e) {
+          message.error(e instanceof Error ? e.message : '修改端口失败');
+        } finally {
+          setSavingServer(false);
+        }
+      },
+    });
+  };
 
   const saveUpdateCfg = async (values: Record<string, unknown>) => {
     setSavingUpd(true);
@@ -113,6 +159,45 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card
+        className="scifi-card"
+        title={
+          <Space>
+            <ApiOutlined />
+            <span>面板监听端口设置（当前：{data.listen_addr}）</span>
+          </Space>
+        }
+      >
+        <Form form={serverForm} layout="inline" onFinish={handleSaveServer} style={{ rowGap: 12 }}>
+          <Form.Item name="host" label="监听地址" rules={[{ required: true }]}>
+            <Input placeholder="0.0.0.0" style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item
+            name="port"
+            label="监听端口"
+            rules={[{ required: true, message: '请输入端口' }]}
+          >
+            <InputNumber min={1} max={65535} style={{ width: 130 }} />
+          </Form.Item>
+          <Form.Item>
+            <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={savingServer}>
+              保存并重启生效
+            </Button>
+          </Form.Item>
+        </Form>
+        {newPortUrl && (
+          <Alert
+            style={{ marginTop: 14 }}
+            type="success"
+            showIcon
+            message="服务正在重启，3 秒后自动跳转至新地址："
+            description={
+              <Typography.Link href={newPortUrl}>{newPortUrl}</Typography.Link>
+            }
+          />
+        )}
+      </Card>
+
       <Card className="scifi-card" title={`在线更新与代理设置（当前版本 v${data.version}）`}>
         <Form form={updForm} layout="vertical" onFinish={saveUpdateCfg}>
           <Row gutter={16}>
