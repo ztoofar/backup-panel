@@ -1,19 +1,62 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{watch, Mutex, RwLock};
 
 use crate::auth::{LoginRateLimiter, SessionStore};
 use crate::config::{AppConfig, DataStore, RunRecord};
 use crate::logger::LogManager;
+
+/// 轻量级任务取消令牌：同时支持同步轮询检查与异步 select! 立即唤醒
+#[derive(Clone)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.rx.clone();
+        loop {
+            if *rx.borrow_and_update() || self.is_cancelled() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadProgress {
     pub id: String,
     pub file_name: String,
     pub remote_path: String,
-    /// "receiving" | "hashing" | "uploading" | "creating" | "done" | "error"
+    /// "receiving" | "hashing" | "uploading" | "creating" | "done" | "error" | "cancelled"
     pub phase: String,
     pub current_file_index: usize,
     pub total_files: usize,
@@ -32,6 +75,8 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub login_limiter: LoginRateLimiter,
     pub is_running: AtomicBool,
+    /// 当前运行中任务的取消令牌（备份 / 仅上传目录任务）
+    pub current_cancel: StdMutex<Option<CancelToken>>,
     pub logger: LogManager,
     pub upload_progress: RwLock<HashMap<String, UploadProgress>>,
     pub active_upload_id: RwLock<Option<String>>,
@@ -61,12 +106,29 @@ impl AppState {
             sessions: SessionStore::new(),
             login_limiter: LoginRateLimiter::new(),
             is_running: AtomicBool::new(false),
+            current_cancel: StdMutex::new(None),
             logger,
             upload_progress: RwLock::new(HashMap::new()),
             active_upload_id: RwLock::new(None),
             direct_client,
             token_refresh_lock: Mutex::new(()),
         })
+    }
+
+    pub fn set_current_cancel(&self, token: Option<CancelToken>) {
+        if let Ok(mut guard) = self.current_cancel.lock() {
+            *guard = token;
+        }
+    }
+
+    pub fn cancel_current_job(&self) -> bool {
+        if let Ok(guard) = self.current_cancel.lock() {
+            if let Some(token) = guard.as_ref() {
+                token.cancel();
+                return true;
+            }
+        }
+        false
     }
 
     pub async fn upsert_record(&self, record: RunRecord) {
@@ -84,11 +146,15 @@ impl AppState {
 
     pub async fn set_upload_progress(&self, progress: UploadProgress) {
         let id = progress.id.clone();
-        let finished = progress.phase == "done" || progress.phase == "error";
+        let finished = progress.phase == "done"
+            || progress.phase == "error"
+            || progress.phase == "cancelled";
         {
             let mut map = self.upload_progress.write().await;
             if map.len() > 50 {
-                map.retain(|_, v| v.phase != "done" && v.phase != "error");
+                map.retain(|_, v| {
+                    v.phase != "done" && v.phase != "error" && v.phase != "cancelled"
+                });
             }
             map.insert(id.clone(), progress);
         }

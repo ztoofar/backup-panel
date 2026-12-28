@@ -15,7 +15,9 @@ use tracing::{error, info, warn};
 use walkdir::WalkDir;
 
 use crate::config::{BaiduConfig, BaiduToken, DataStore, UploadFileResult};
-use crate::state::{AppState, UploadProgress};
+use crate::state::{AppState, CancelToken, UploadProgress};
+
+pub const CANCELLED_ERR: &str = "任务已被手动终止";
 
 pub fn effective_chunk_size(cfg: &BaiduConfig) -> usize {
     let mb = match cfg.chunk_size_mb {
@@ -197,7 +199,11 @@ pub fn token_status(store: &DataStore) -> Value {
     }
 }
 
-fn scan_file_chunks_md5(path: &Path, chunk_size: usize) -> Result<(u64, Vec<String>), String> {
+fn scan_file_chunks_md5(
+    path: &Path,
+    chunk_size: usize,
+    cancel: Option<&CancelToken>,
+) -> Result<(u64, Vec<String>), String> {
     let mut file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
     let size = file
         .metadata()
@@ -208,6 +214,9 @@ fn scan_file_chunks_md5(path: &Path, chunk_size: usize) -> Result<(u64, Vec<Stri
     let mut buf = vec![0u8; chunk_size];
 
     loop {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(CANCELLED_ERR.into());
+        }
         let mut read_total = 0;
         while read_total < chunk_size {
             let n = file
@@ -445,14 +454,26 @@ impl ProgressTracker {
     }
 }
 
-/// 流式分片上传单个文件到百度网盘（支持实时进度回报）
+async fn wait_cancel(cancel: Option<&CancelToken>) {
+    match cancel {
+        Some(c) => c.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 流式分片上传单个文件到百度网盘（支持实时进度回报与手动终止）
 pub async fn upload_single_file(
     local_path: &Path,
     remote_path: &str,
     cfg: &BaiduConfig,
     state: &AppState,
     tracker: Option<&ProgressTracker>,
+    cancel: Option<&CancelToken>,
 ) -> Result<(), String> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_ERR.into());
+    }
+
     let file_name = local_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -475,13 +496,23 @@ pub async fn upload_single_file(
 
     let chunk_size = effective_chunk_size(cfg);
     let concurrency = effective_concurrency(cfg);
-    let token = get_valid_token(cfg, state).await?;
+    let token = tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => return Err(CANCELLED_ERR.into()),
+        res = get_valid_token(cfg, state) => res?,
+    };
     let local_owned = local_path.to_path_buf();
+    let cancel_scan = cancel.cloned();
 
-    let (size, block_list) =
-        tokio::task::spawn_blocking(move || scan_file_chunks_md5(&local_owned, chunk_size))
-            .await
-            .map_err(|e| format!("扫描文件任务异常: {e}"))??;
+    let (size, block_list) = tokio::task::spawn_blocking(move || {
+        scan_file_chunks_md5(&local_owned, chunk_size, cancel_scan.as_ref())
+    })
+    .await
+    .map_err(|e| format!("扫描文件任务异常: {e}"))??;
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_ERR.into());
+    }
 
     let total_parts = block_list.len();
     if let Some(t) = tracker {
@@ -503,15 +534,18 @@ pub async fn upload_single_file(
     }
 
     let client = &state.direct_client;
-    let uploadid = precreate(
-        client,
-        remote_path,
-        size,
-        &block_list,
-        &token.access_token,
-        cfg.overwrite,
-    )
-    .await?;
+    let uploadid = tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => return Err(CANCELLED_ERR.into()),
+        res = precreate(
+            client,
+            remote_path,
+            size,
+            &block_list,
+            &token.access_token,
+            cfg.overwrite,
+        ) => res?,
+    };
 
     let sem = Arc::new(Semaphore::new(concurrency));
     let done_parts = Arc::new(AtomicUsize::new(0));
@@ -519,11 +553,20 @@ pub async fn upload_single_file(
     let mut join_set: JoinSet<(usize, Result<(), String>)> = JoinSet::new();
 
     for part_idx in 0..total_parts {
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| format!("并发信号量异常: {e}"))?;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            join_set.abort_all();
+            return Err(CANCELLED_ERR.into());
+        }
+
+        let permit = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel) => {
+                join_set.abort_all();
+                return Err(CANCELLED_ERR.into());
+            }
+            p = sem.clone().acquire_owned() => p.map_err(|e| format!("并发信号量异常: {e}"))?,
+        };
+
         let p = local_path.to_path_buf();
         let client_cloned = client.clone();
         let remote_owned = remote_path.to_string();
@@ -533,9 +576,13 @@ pub async fn upload_single_file(
         let tracker_cloned = tracker.cloned();
         let done_parts_c = done_parts.clone();
         let done_bytes_c = done_bytes.clone();
+        let cancel_cloned = cancel.cloned();
 
         join_set.spawn(async move {
             let _permit = permit;
+            if cancel_cloned.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return (part_idx, Err(CANCELLED_ERR.into()));
+            }
             let chunk = match tokio::task::spawn_blocking(move || {
                 read_chunk_at(&p, part_idx, chunk_size)
             })
@@ -550,15 +597,18 @@ pub async fn upload_single_file(
                 "正在并发上传 {remote_owned} 分片 {}/{total_parts}",
                 part_idx + 1
             );
-            let res = upload_part(
-                &client_cloned,
-                &remote_owned,
-                &uploadid_owned,
-                part_idx,
-                chunk,
-                &token_owned,
-            )
-            .await;
+            let res = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel_cloned.as_ref()) => Err(CANCELLED_ERR.into()),
+                r = upload_part(
+                    &client_cloned,
+                    &remote_owned,
+                    &uploadid_owned,
+                    part_idx,
+                    chunk,
+                    &token_owned,
+                ) => r,
+            };
 
             if res.is_ok() {
                 let dp = done_parts_c.fetch_add(1, Ordering::SeqCst) + 1;
@@ -584,14 +634,34 @@ pub async fn upload_single_file(
     }
 
     let mut failed_parts = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_cancel(cancel) => {
+                join_set.abort_all();
+                return Err(CANCELLED_ERR.into());
+            }
+            joined = join_set.join_next() => joined,
+        };
+        let Some(joined) = next else {
+            break;
+        };
         match joined {
             Ok((_, Ok(()))) => {}
             Ok((idx, Err(e))) => {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    join_set.abort_all();
+                    return Err(CANCELLED_ERR.into());
+                }
                 error!("{e}");
                 failed_parts.push(idx);
             }
-            Err(e) => return Err(format!("分片上传协程异常: {e}")),
+            Err(e) => {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(CANCELLED_ERR.into());
+                }
+                return Err(format!("分片上传协程异常: {e}"));
+            }
         }
     }
 
@@ -603,29 +673,38 @@ pub async fn upload_single_file(
         );
         let mut still_failed = Vec::new();
         for part_idx in failed_parts {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(CANCELLED_ERR.into());
+            }
             let p = local_path.to_path_buf();
             let chunk =
                 tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx, chunk_size))
                     .await
                     .map_err(|e| format!("补传读取分片失败: {e}"))??;
 
-            if upload_part(
-                client,
-                remote_path,
-                &uploadid,
-                part_idx,
-                chunk,
-                &token.access_token,
-            )
-            .await
-            .is_err()
-            {
+            let retry_res = tokio::select! {
+                biased;
+                _ = wait_cancel(cancel) => return Err(CANCELLED_ERR.into()),
+                r = upload_part(
+                    client,
+                    remote_path,
+                    &uploadid,
+                    part_idx,
+                    chunk,
+                    &token.access_token,
+                ) => r,
+            };
+            if retry_res.is_err() {
                 still_failed.push(part_idx);
             }
         }
         if !still_failed.is_empty() {
             return Err(format!("分片 {:?} 补传后仍失败", still_failed));
         }
+    }
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_ERR.into());
     }
 
     if let Some(t) = tracker {
@@ -643,16 +722,19 @@ pub async fn upload_single_file(
         .await;
     }
 
-    create_file(
-        client,
-        remote_path,
-        size,
-        &uploadid,
-        &block_list,
-        &token.access_token,
-        cfg.overwrite,
-    )
-    .await?;
+    tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => return Err(CANCELLED_ERR.into()),
+        res = create_file(
+            client,
+            remote_path,
+            size,
+            &uploadid,
+            &block_list,
+            &token.access_token,
+            cfg.overwrite,
+        ) => res?,
+    }
 
     info!("文件上传成功: {remote_path}");
     Ok(())
@@ -664,13 +746,21 @@ pub async fn upload_directory(
     cfg: &BaiduConfig,
     state: &Arc<AppState>,
     upload_id: Option<String>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<UploadFileResult>, String> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_ERR.into());
+    }
     if !local_dir.exists() {
         return Err(format!("本地备份目录不存在: {}", local_dir.display()));
     }
 
     // 提前校验一次 Token，避免每个文件都报同样错误
-    let _ = get_valid_token(cfg, state).await?;
+    let _ = tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => return Err(CANCELLED_ERR.into()),
+        res = get_valid_token(cfg, state) => res?,
+    };
 
     let files: Vec<std::path::PathBuf> = WalkDir::new(local_dir)
         .into_iter()
@@ -681,8 +771,14 @@ pub async fn upload_directory(
 
     let total_files = files.len();
     let mut results = Vec::new();
+    let mut was_cancelled = false;
 
     for (idx, path) in files.iter().enumerate() {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            was_cancelled = true;
+            break;
+        }
+
         let rel = path
             .strip_prefix(local_dir)
             .unwrap_or(path)
@@ -697,39 +793,56 @@ pub async fn upload_directory(
             total_files,
         });
 
-        match upload_single_file(path, &remote_path, cfg, state, tracker.as_ref()).await {
+        match upload_single_file(path, &remote_path, cfg, state, tracker.as_ref(), cancel).await {
             Ok(()) => results.push(UploadFileResult {
                 local_path: path.display().to_string(),
                 remote_path,
                 success: true,
                 message: "上传成功".into(),
             }),
-            Err(e) => results.push(UploadFileResult {
-                local_path: path.display().to_string(),
-                remote_path,
-                success: false,
-                message: e,
-            }),
+            Err(e) => {
+                let cancelled_now = cancel.is_some_and(|c| c.is_cancelled());
+                results.push(UploadFileResult {
+                    local_path: path.display().to_string(),
+                    remote_path,
+                    success: false,
+                    message: e,
+                });
+                if cancelled_now {
+                    was_cancelled = true;
+                    break;
+                }
+            }
         }
     }
 
     if let Some(uid) = upload_id {
         let ok = results.iter().filter(|r| r.success).count();
-        let all_ok = ok == results.len();
+        let all_ok = !was_cancelled && ok == results.len();
+        let (phase, msg) = if was_cancelled {
+            (
+                "cancelled".into(),
+                format!("上传任务已被手动终止（已完成 {ok}/{total_files}）"),
+            )
+        } else if all_ok {
+            ("done".into(), format!("目录上传完成：{ok}/{total_files} 成功"))
+        } else {
+            ("error".into(), format!("目录上传完成：{ok}/{total_files} 成功"))
+        };
         state
             .set_upload_progress(UploadProgress {
                 id: uid,
                 file_name: local_dir.display().to_string(),
                 remote_path: cfg.remote_base_path.clone(),
-                phase: if all_ok { "done".into() } else { "error".into() },
-                current_file_index: total_files,
+                phase,
+                current_file_index: results.len(),
                 total_files,
                 uploaded_parts: 0,
                 total_parts: 0,
                 uploaded_bytes: 0,
                 total_bytes: 0,
-                percent: 100,
-                message: format!("目录上传完成：{ok}/{total_files} 成功"),
+                percent: if was_cancelled { 0 } else { 100 },
+                message: msg,
             })
             .await;
     }

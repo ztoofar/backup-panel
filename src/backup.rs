@@ -3,24 +3,28 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Command;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::baidu;
 use crate::config::{BackupTask, BackupTaskKind, RunRecord, TaskResult};
-use crate::state::AppState;
+use crate::state::{AppState, CancelToken};
 use crate::wechat;
 
-/// RAII 防重入守卫：无论任务正常结束还是意外 panic，Drop 时自动释放运行锁
+const CANCELLED_MSG: &str = "任务已被手动终止";
+
+/// RAII 防重入守卫：无论任务正常结束还是意外 panic，Drop 时自动释放运行锁与取消令牌
 struct RunningGuard(Arc<AppState>);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        self.0.set_current_cancel(None);
         self.0.is_running.store(false, Ordering::SeqCst);
     }
 }
@@ -74,7 +78,11 @@ fn archive_directory(
     source: &Path,
     dest_tar_gz: &Path,
     exclude_patterns: &[String],
+    cancel: Option<&CancelToken>,
 ) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_MSG.into());
+    }
     if let Some(parent) = dest_tar_gz.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
@@ -87,29 +95,35 @@ fn archive_directory(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "archive".into());
 
-    if exclude_patterns.is_empty() {
-        tar.append_dir_all(&root_name, source)
-            .map_err(|e| format!("打包目录失败: {e}"))?;
-    } else {
-        for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
-            let path = entry.path();
-            let Ok(rel) = path.strip_prefix(source) else {
-                continue;
-            };
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
-            if should_exclude(rel, exclude_patterns) {
-                continue;
-            }
-            let archive_path = Path::new(&root_name).join(rel);
-            if path.is_file() {
-                tar.append_path_with_name(path, &archive_path)
-                    .map_err(|e| format!("打包文件失败 ({}): {e}", path.display()))?;
-            } else if path.is_dir() {
-                let _ = tar.append_dir(&archive_path, path);
-            }
+    for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            drop(tar);
+            let _ = std::fs::remove_file(dest_tar_gz);
+            return Err(CANCELLED_MSG.into());
         }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(source) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if !exclude_patterns.is_empty() && should_exclude(rel, exclude_patterns) {
+            continue;
+        }
+        let archive_path = Path::new(&root_name).join(rel);
+        if path.is_file() {
+            tar.append_path_with_name(path, &archive_path)
+                .map_err(|e| format!("打包文件失败 ({}): {e}", path.display()))?;
+        } else if path.is_dir() {
+            let _ = tar.append_dir(&archive_path, path);
+        }
+    }
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        drop(tar);
+        let _ = std::fs::remove_file(dest_tar_gz);
+        return Err(CANCELLED_MSG.into());
     }
 
     tar.finish().map_err(|e| format!("完成打包失败: {e}"))?;
@@ -118,110 +132,174 @@ fn archive_directory(
     Ok(format!("目录已打包 ({size} 字节)"))
 }
 
-pub async fn execute_single_task(task: &BackupTask, backup_dir: &Path) -> TaskResult {
-    let start = Instant::now();
+async fn run_command_cancellable(
+    mut cmd: Command,
+    cancel: Option<&CancelToken>,
+) -> Result<std::process::Output, String> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_MSG.into());
+    }
+    cmd.kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
 
-    let res: Result<String, String> = match &task.kind {
-        BackupTaskKind::LocalPath {
-            source_path,
-            output_name,
-            exclude_patterns,
-        } => {
-            let src = PathBuf::from(source_path.trim());
-            let excludes = exclude_patterns.clone();
-            match sanitize_output_name(output_name) {
-                Err(e) => Err(e),
-                Ok(safe_name) => {
-                    let dest = backup_dir.join(safe_name);
-                    if !src.exists() {
-                        Err(format!("源路径不存在: {}", src.display()))
-                    } else if src.is_dir() {
-                        tokio::task::spawn_blocking(move || {
-                            archive_directory(&src, &dest, &excludes)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("打包线程异常: {e}")))
-                    } else {
-                        if let Some(parent) = dest.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
-                        }
-                        match tokio::fs::copy(&src, &dest).await {
-                            Ok(bytes) => Ok(format!("文件已复制 ({bytes} 字节)")),
-                            Err(e) => Err(format!("复制文件失败: {e}")),
-                        }
-                    }
+    match cancel {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(CANCELLED_MSG.into()),
+                res = child.wait_with_output() => {
+                    res.map_err(|e| format!("等待命令执行失败: {e}"))
                 }
             }
         }
-        BackupTaskKind::RemoteScp {
-            host,
-            port,
-            user,
-            ssh_key_path,
-            remote_path,
-            output_name,
-        } => match sanitize_output_name(output_name) {
-            Err(e) => Err(e),
-            Ok(safe_name) => {
-                let dest = backup_dir.join(safe_name);
-                if let Some(parent) = dest.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let mut cmd = Command::new("scp");
-                if !ssh_key_path.trim().is_empty() {
-                    cmd.arg("-i").arg(ssh_key_path.trim());
-                }
-                let remote_spec = format!("{}@{}:{}", user.trim(), host.trim(), remote_path.trim());
-                cmd.arg("-P")
-                    .arg(port.to_string())
-                    .arg("-o")
-                    .arg("ConnectTimeout=10")
-                    .arg("-o")
-                    .arg("StrictHostKeyChecking=no")
-                    .arg(remote_spec)
-                    .arg(&dest);
+        None => child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("等待命令执行失败: {e}")),
+    }
+}
 
-                match cmd.output().await {
-                    Ok(out) if out.status.success() => Ok("SCP 拉取成功".into()),
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        Err(format!("SCP 失败 ({:?}): {}", out.status.code(), stderr))
-                    }
-                    Err(e) => Err(format!("执行 scp 命令失败: {e}")),
-                }
-            }
-        },
-        BackupTaskKind::ShellCommand {
-            command,
-            output_name,
-        } => match sanitize_output_name(output_name) {
-            Err(e) => Err(e),
-            Ok(safe_name) => {
-                let dest = backup_dir.join(safe_name);
-                if let Some(parent) = dest.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let output = if cfg!(windows) {
-                    Command::new("cmd").arg("/C").arg(command).output().await
-                } else {
-                    Command::new("sh").arg("-c").arg(command).output().await
-                };
+pub async fn execute_single_task(
+    task: &BackupTask,
+    backup_dir: &Path,
+    cancel: Option<&CancelToken>,
+) -> TaskResult {
+    let start = Instant::now();
 
-                match output {
-                    Ok(out) if out.status.success() => {
-                        match tokio::fs::write(&dest, &out.stdout).await {
-                            Ok(()) => Ok(format!("命令输出已保存 ({} 字节)", out.stdout.len())),
-                            Err(e) => Err(format!("写入命令输出失败: {e}")),
+    let res: Result<String, String> = if cancel.is_some_and(|c| c.is_cancelled()) {
+        Err(CANCELLED_MSG.into())
+    } else {
+        match &task.kind {
+            BackupTaskKind::LocalPath {
+                source_path,
+                output_name,
+                exclude_patterns,
+            } => {
+                let src = PathBuf::from(source_path.trim());
+                let excludes = exclude_patterns.clone();
+                match sanitize_output_name(output_name) {
+                    Err(e) => Err(e),
+                    Ok(safe_name) => {
+                        let dest = backup_dir.join(safe_name);
+                        if !src.exists() {
+                            Err(format!("源路径不存在: {}", src.display()))
+                        } else if src.is_dir() {
+                            let cancel_cloned = cancel.cloned();
+                            tokio::task::spawn_blocking(move || {
+                                archive_directory(&src, &dest, &excludes, cancel_cloned.as_ref())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("打包线程异常: {e}")))
+                        } else {
+                            if let Some(parent) = dest.parent() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
+                            let copy_res = match cancel {
+                                Some(token) => {
+                                    tokio::select! {
+                                        biased;
+                                        _ = token.cancelled() => {
+                                            let _ = tokio::fs::remove_file(&dest).await;
+                                            Err(CANCELLED_MSG.to_string())
+                                        }
+                                        r = tokio::fs::copy(&src, &dest) => {
+                                            r.map(|bytes| format!("文件已复制 ({bytes} 字节)"))
+                                                .map_err(|e| format!("复制文件失败: {e}"))
+                                        }
+                                    }
+                                }
+                                None => tokio::fs::copy(&src, &dest)
+                                    .await
+                                    .map(|bytes| format!("文件已复制 ({bytes} 字节)"))
+                                    .map_err(|e| format!("复制文件失败: {e}")),
+                            };
+                            copy_res
                         }
                     }
-                    Ok(out) => {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        Err(format!("命令退出码 {:?}: {}", out.status.code(), stderr))
-                    }
-                    Err(e) => Err(format!("执行命令失败: {e}")),
                 }
             }
-        },
+            BackupTaskKind::RemoteScp {
+                host,
+                port,
+                user,
+                ssh_key_path,
+                remote_path,
+                output_name,
+            } => match sanitize_output_name(output_name) {
+                Err(e) => Err(e),
+                Ok(safe_name) => {
+                    let dest = backup_dir.join(safe_name);
+                    if let Some(parent) = dest.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let mut cmd = Command::new("scp");
+                    if !ssh_key_path.trim().is_empty() {
+                        cmd.arg("-i").arg(ssh_key_path.trim());
+                    }
+                    let remote_spec =
+                        format!("{}@{}:{}", user.trim(), host.trim(), remote_path.trim());
+                    cmd.arg("-P")
+                        .arg(port.to_string())
+                        .arg("-o")
+                        .arg("ConnectTimeout=10")
+                        .arg("-o")
+                        .arg("StrictHostKeyChecking=no")
+                        .arg(remote_spec)
+                        .arg(&dest);
+
+                    match run_command_cancellable(cmd, cancel).await {
+                        Ok(out) if out.status.success() => Ok("SCP 拉取成功".into()),
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            Err(format!("SCP 失败 ({:?}): {}", out.status.code(), stderr))
+                        }
+                        Err(e) => {
+                            if cancel.is_some_and(|c| c.is_cancelled()) {
+                                let _ = tokio::fs::remove_file(&dest).await;
+                            }
+                            Err(e)
+                        }
+                    }
+                }
+            },
+            BackupTaskKind::ShellCommand {
+                command,
+                output_name,
+            } => match sanitize_output_name(output_name) {
+                Err(e) => Err(e),
+                Ok(safe_name) => {
+                    let dest = backup_dir.join(safe_name);
+                    if let Some(parent) = dest.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let cmd = if cfg!(windows) {
+                        let mut c = Command::new("cmd");
+                        c.arg("/C").arg(command);
+                        c
+                    } else {
+                        let mut c = Command::new("sh");
+                        c.arg("-c").arg(command);
+                        c
+                    };
+
+                    match run_command_cancellable(cmd, cancel).await {
+                        Ok(out) if out.status.success() => {
+                            match tokio::fs::write(&dest, &out.stdout).await {
+                                Ok(()) => Ok(format!("命令输出已保存 ({} 字节)", out.stdout.len())),
+                                Err(e) => Err(format!("写入命令输出失败: {e}")),
+                            }
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            Err(format!("命令退出码 {:?}: {}", out.status.code(), stderr))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            },
+        }
     };
 
     let duration_ms = start.elapsed().as_millis();
@@ -237,7 +315,11 @@ pub async fn execute_single_task(task: &BackupTask, backup_dir: &Path) -> TaskRe
             }
         }
         Err(err) => {
-            error!("任务 [{}] 失败: {err}", task.name);
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                warn!("任务 [{}] 已终止: {err}", task.name);
+            } else {
+                error!("任务 [{}] 失败: {err}", task.name);
+            }
             TaskResult {
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
@@ -396,6 +478,8 @@ pub async fn run_backup_job(
     let run_id = Uuid::new_v4().to_string();
     let trigger_owned = trigger.to_string();
     let id_ret = run_id.clone();
+    let cancel = CancelToken::new();
+    state.set_current_cancel(Some(cancel.clone()));
 
     tokio::spawn(async move {
         let _guard = RunningGuard(state.clone());
@@ -419,16 +503,23 @@ pub async fn run_backup_job(
         let job_start = Instant::now();
         let mut fail_count = 0usize;
         for task in cfg.tasks.iter().filter(|t| t.enabled) {
-            let result = execute_single_task(task, &backup_dir).await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            let result = execute_single_task(task, &backup_dir, Some(&cancel)).await;
             if !result.success {
                 fail_count += 1;
             }
             record.task_results.push(result);
             state.upsert_record(record.clone()).await;
+            if cancel.is_cancelled() {
+                break;
+            }
         }
 
         // 2. 按配置决定是否上传百度网盘（支持按日期子目录归档）
-        let should_upload = override_upload.unwrap_or(cfg.schedule.auto_upload_baidu);
+        let should_upload =
+            !cancel.is_cancelled() && override_upload.unwrap_or(cfg.schedule.auto_upload_baidu);
         let mut upload_fail_count = 0usize;
         let mut upload_error_summary = String::new();
         let mut deleted_count = 0usize;
@@ -450,11 +541,12 @@ pub async fn run_backup_job(
                 &effective_baidu_cfg,
                 &state,
                 Some(uid),
+                Some(&cancel),
             )
             .await
             {
                 Ok(mut results) => {
-                    if cfg.schedule.delete_after_upload {
+                    if cfg.schedule.delete_after_upload && !cancel.is_cancelled() {
                         for r in results.iter_mut().filter(|r| r.success) {
                             match tokio::fs::remove_file(&r.local_path).await {
                                 Ok(()) => {
@@ -480,6 +572,22 @@ pub async fn run_backup_job(
             }
         }
 
+        record.finished_at = Some(Local::now());
+
+        if cancel.is_cancelled() {
+            warn!("备份任务 [{}] 已被手动终止", record.id);
+            let task_ok = record.task_results.iter().filter(|r| r.success).count();
+            let up_ok = record.upload_results.iter().filter(|r| r.success).count();
+            record.status = "cancelled".into();
+            record.summary = format!(
+                "任务已被手动终止（已完成备份 {task_ok}/{}，网盘上传 {up_ok}/{}）",
+                record.task_results.len(),
+                record.upload_results.len()
+            );
+            state.upsert_record(record).await;
+            return;
+        }
+
         // 3. 按策略发送企业微信通知（仅上传成功或任意步骤失败时发送）
         if let Some(notice) = build_notice_if_needed(
             &record.trigger,
@@ -499,7 +607,6 @@ pub async fn run_backup_job(
             wechat::send_wechat_notice(&state.direct_client, &cfg.wechat, &notice).await;
         }
 
-        record.finished_at = Some(Local::now());
         record.status = if fail_count == 0 && upload_fail_count == 0 {
             "success".into()
         } else if fail_count < record.task_results.len()
@@ -543,6 +650,8 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
 
     let run_id = Uuid::new_v4().to_string();
     let id_ret = run_id.clone();
+    let cancel = CancelToken::new();
+    state.set_current_cancel(Some(cancel.clone()));
 
     tokio::spawn(async move {
         let _guard = RunningGuard(state.clone());
@@ -574,10 +683,23 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
             &effective_baidu_cfg,
             &state,
             Some(uid),
+            Some(&cancel),
         )
         .await
         {
             Ok(mut results) => {
+                if cancel.is_cancelled() {
+                    let ok_count = results.iter().filter(|r| r.success).count();
+                    let total = results.len();
+                    warn!("仅上传任务 [{}] 已被手动终止", record.id);
+                    record.upload_results = results;
+                    record.status = "cancelled".into();
+                    record.summary = format!("上传任务已被手动终止（已完成 {ok_count}/{total}）");
+                    record.finished_at = Some(Local::now());
+                    state.upsert_record(record).await;
+                    return;
+                }
+
                 let mut deleted_count = 0usize;
                 if cfg.schedule.delete_after_upload {
                     for r in results.iter_mut().filter(|r| r.success) {
@@ -628,6 +750,14 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
                 };
             }
             Err(e) => {
+                if cancel.is_cancelled() {
+                    warn!("仅上传任务 [{}] 已被手动终止", record.id);
+                    record.status = "cancelled".into();
+                    record.summary = "上传任务已被手动终止".into();
+                    record.finished_at = Some(Local::now());
+                    state.upsert_record(record).await;
+                    return;
+                }
                 if let Some(notice) = build_notice_if_needed(
                     &record.trigger,
                     &[],
@@ -651,4 +781,52 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
     });
 
     Ok(id_ret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_cancel_shell_command_task() {
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let temp_dir = std::env::temp_dir().join(format!("backup_panel_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let sleep_cmd = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "sleep 10"
+        };
+        let task = BackupTask {
+            id: "test-cancel-1".into(),
+            name: "长耗时命令测试".into(),
+            enabled: true,
+            kind: BackupTaskKind::ShellCommand {
+                command: sleep_cmd.into(),
+                output_name: "sleep_out.txt".into(),
+            },
+        };
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = Instant::now();
+        let res = execute_single_task(&task, &temp_dir, Some(&cancel)).await;
+        let elapsed = start.elapsed();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(!res.success);
+        assert_eq!(res.message, CANCELLED_MSG);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "取消任务耗时过长: {:?}",
+            elapsed
+        );
+    }
 }

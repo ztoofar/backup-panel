@@ -67,9 +67,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/baidu/upload-file",
             post(upload_browser_file).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
         )
-        // 手动触发与历史
+        // 手动触发、终止与历史
         .route("/api/run/backup", post(trigger_backup))
         .route("/api/run/upload-backup-dir", post(trigger_upload_dir))
+        .route("/api/run/cancel", post(cancel_running_job))
         .route("/api/history", get(get_history))
         // 在线更新、服务端口与配置导入导出
         .route("/api/system/server", put(update_server_config))
@@ -514,7 +515,7 @@ async fn test_single_task(
     };
 
     let _ = tokio::fs::create_dir_all(&backup_dir).await;
-    let result = backup::execute_single_task(&task, &backup_dir).await;
+    let result = backup::execute_single_task(&task, &backup_dir, None).await;
     Ok(Json(json!({
         "ok": result.success,
         "result": result
@@ -747,6 +748,7 @@ async fn upload_local_path(
             &baidu_cfg,
             &state,
             Some(&tracker),
+            None,
         )
         .await;
         match res {
@@ -795,7 +797,7 @@ async fn upload_local_path(
         }
     } else {
         let results =
-            baidu::upload_directory(&local_path, &baidu_cfg, &state, Some(upload_id.clone()))
+            baidu::upload_directory(&local_path, &baidu_cfg, &state, Some(upload_id.clone()), None)
                 .await
                 .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e))?;
         let ok = results.iter().filter(|r| r.success).count();
@@ -996,7 +998,7 @@ async fn upload_browser_file(
     };
 
     let upload_res =
-        baidu::upload_single_file(&tmp_path, &remote_path, &baidu_cfg, &state, Some(&tracker))
+        baidu::upload_single_file(&tmp_path, &remote_path, &baidu_cfg, &state, Some(&tracker), None)
             .await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
 
@@ -1034,6 +1036,22 @@ async fn trigger_upload_dir(
         .await
         .map_err(|e| err_resp(StatusCode::CONFLICT, e))?;
     Ok(Json(json!({ "ok": true, "run_id": run_id })))
+}
+
+async fn cancel_running_job(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.is_running.load(Ordering::SeqCst) {
+        return Err(err_resp(StatusCode::CONFLICT, "当前没有正在运行的任务"));
+    }
+    if state.cancel_current_job() {
+        Ok(Json(json!({
+            "ok": true,
+            "message": "已发送终止信号，任务正在停止..."
+        })))
+    } else {
+        Err(err_resp(StatusCode::CONFLICT, "当前没有可终止的任务"))
+    }
 }
 
 async fn get_history(

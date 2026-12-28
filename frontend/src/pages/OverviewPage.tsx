@@ -11,6 +11,7 @@ import {
   CloudOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
+  StopOutlined,
   SyncOutlined,
 } from '@ant-design/icons';
 import { apiRequest, formatBytes } from '../api/client';
@@ -56,6 +57,19 @@ export default function OverviewPage({ data, onRefresh }: Props) {
     }
   };
 
+  const handleCancelJob = async () => {
+    setBusyBtn('cancel_job');
+    try {
+      const res = await apiRequest<{ message?: string }>('/api/run/cancel', { method: 'POST' });
+      message.warning(res.message || '已发送终止信号，任务正在停止...');
+      onRefresh();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '终止任务失败');
+    } finally {
+      setBusyBtn(null);
+    }
+  };
+
   const handleManualRefresh = () => {
     onRefresh();
     message.success('已刷新面板状态');
@@ -80,6 +94,7 @@ export default function OverviewPage({ data, onRefresh }: Props) {
   const statusTag = (st: string) => {
     if (st === 'success') return <Tag icon={<CheckCircleOutlined />} color="success">成功</Tag>;
     if (st === 'running') return <Tag icon={<SyncOutlined spin />} color="processing">运行中</Tag>;
+    if (st === 'cancelled') return <Tag icon={<StopOutlined />} color="orange">已终止</Tag>;
     if (st === 'partial_failed') return <Tag color="warning">部分失败</Tag>;
     return <Tag icon={<CloseCircleOutlined />} color="error">失败</Tag>;
   };
@@ -174,6 +189,25 @@ export default function OverviewPage({ data, onRefresh }: Props) {
           >
             仅上传备份目录到网盘
           </Button>
+          {data.is_running && (
+            <Popconfirm
+              title="确认手动终止当前正在运行的任务？"
+              description="将立即中断正在执行的打包、命令或网盘上传，未完成的临时文件会被清理。"
+              okText="确认终止"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void handleCancelJob()}
+            >
+              <Button
+                danger
+                type="primary"
+                icon={<StopOutlined />}
+                loading={busyBtn === 'cancel_job'}
+              >
+                终止当前任务
+              </Button>
+            </Popconfirm>
+          )}
         </Space>
         {data.active_upload && (
           <div style={{ marginTop: 16 }}>

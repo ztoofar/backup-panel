@@ -7,6 +7,7 @@ import {
   Drawer,
   Layout,
   Menu,
+  Popconfirm,
   Space,
   Spin,
   Tag,
@@ -26,6 +27,7 @@ import {
   MenuUnfoldOutlined,
   ScheduleOutlined,
   SettingOutlined,
+  StopOutlined,
 } from '@ant-design/icons';
 import { ApiError, apiRequest } from './api/client';
 import type { DashboardData, ThemeMode } from './types';
@@ -42,6 +44,38 @@ const { Sider, Content } = Layout;
 type NavKey = 'overview' | 'tasks' | 'schedule' | 'baidu' | 'logs' | 'system';
 
 const THEME_ORDER: ThemeMode[] = ['dark', 'ultra-dark', 'light'];
+
+function TopbarCancelButton({ onDone }: { onDone: () => void }) {
+  const { message } = AntdApp.useApp();
+  const [cancelling, setCancelling] = useState(false);
+
+  const handleCancel = async () => {
+    setCancelling(true);
+    try {
+      const res = await apiRequest<{ message?: string }>('/api/run/cancel', { method: 'POST' });
+      message.warning(res.message || '已发送终止信号，任务正在停止...');
+      onDone();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '终止任务失败');
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  return (
+    <Popconfirm
+      title="确认手动终止当前正在运行的任务？"
+      okText="确认终止"
+      cancelText="取消"
+      okButtonProps={{ danger: true }}
+      onConfirm={() => void handleCancel()}
+    >
+      <Button size="small" danger icon={<StopOutlined />} loading={cancelling}>
+        终止任务
+      </Button>
+    </Popconfirm>
+  );
+}
 
 export default function App() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -266,9 +300,12 @@ export default function App() {
                 </Space>
                 <Space size={10} align="center">
                   {data?.is_running ? (
-                    <Tag color="processing" style={{ margin: 0 }}>
-                      任务执行中
-                    </Tag>
+                    <>
+                      <Tag color="processing" style={{ margin: 0 }}>
+                        任务执行中
+                      </Tag>
+                      <TopbarCancelButton onDone={() => void loadDashboard()} />
+                    </>
                   ) : (
                     <Tag color="success" style={{ margin: 0 }}>
                       服务正常

@@ -193,7 +193,7 @@ pub struct RunRecord {
     pub trigger: String, // "schedule" | "manual" | "upload_only"
     pub started_at: DateTime<Local>,
     pub finished_at: Option<DateTime<Local>>,
-    pub status: String, // "running" | "success" | "partial_failed" | "failed"
+    pub status: String, // "running" | "success" | "partial_failed" | "failed" | "cancelled"
     pub task_results: Vec<TaskResult>,
     pub upload_results: Vec<UploadFileResult>,
     pub summary: String,

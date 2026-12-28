@@ -101,7 +101,7 @@ export interface UploadProgress {
   id: string;
   file_name: string;
   remote_path: string;
-  phase: 'receiving' | 'hashing' | 'uploading' | 'creating' | 'done' | 'error';
+  phase: 'receiving' | 'hashing' | 'uploading' | 'creating' | 'done' | 'error' | 'cancelled';
   current_file_index: number;
   total_files: number;
   uploaded_parts: number;
