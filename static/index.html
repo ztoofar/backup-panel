@@ -151,6 +151,7 @@
         <button class="tab-btn" data-tab="tasks" onclick="switchTab('tasks')">备份任务</button>
         <button class="tab-btn" data-tab="schedule" onclick="switchTab('schedule')">定时与通知</button>
         <button class="tab-btn" data-tab="baidu" onclick="switchTab('baidu')">百度网盘 & 上传</button>
+        <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')">运行日志</button>
         <button class="tab-btn" data-tab="security" onclick="switchTab('security')">系统与更新</button>
       </div>
 
@@ -379,7 +380,64 @@
         </div>
       </section>
 
-      <!-- Tab 5: 系统与更新 -->
+      <!-- Tab 5: 运行日志 -->
+      <section id="tab-logs" class="hidden">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+            <h2 style="margin:0;">实时运行日志</h2>
+            <div class="btn-group">
+              <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
+                日志级别:
+                <select id="logLevelSelect" style="width:auto;margin:0;padding:6px 10px;">
+                  <option value="error">ERROR</option>
+                  <option value="warn">WARN</option>
+                  <option value="info">INFO</option>
+                  <option value="debug">DEBUG</option>
+                  <option value="trace">TRACE</option>
+                </select>
+              </label>
+              <button class="btn btn-sm" onclick="saveLogLevel()">应用级别</button>
+              <button class="btn btn-secondary btn-sm" onclick="loadLogs()">刷新</button>
+              <button class="btn btn-danger btn-sm" onclick="clearLogs()">清空</button>
+            </div>
+          </div>
+
+          <div class="form-row" style="margin-bottom:10px;">
+            <div>
+              <label>关键词过滤</label>
+              <input id="logKeyword" type="text" placeholder="输入关键词回车筛选..." onkeydown="if(event.key==='Enter')loadLogs()" />
+            </div>
+            <div>
+              <label>按级别筛选显示</label>
+              <select id="logFilterLevel" onchange="loadLogs()">
+                <option value="ALL">全部级别</option>
+                <option value="ERROR">仅 ERROR</option>
+                <option value="WARN">仅 WARN</option>
+                <option value="INFO">仅 INFO</option>
+                <option value="DEBUG">仅 DEBUG</option>
+                <option value="TRACE">仅 TRACE</option>
+              </select>
+            </div>
+            <div>
+              <label>显示条数</label>
+              <select id="logLimit" onchange="loadLogs()">
+                <option value="100">最近 100 条</option>
+                <option value="200" selected>最近 200 条</option>
+                <option value="500">最近 500 条</option>
+                <option value="1000">最近 1000 条</option>
+              </select>
+            </div>
+          </div>
+
+          <label style="display:flex;align-items:center;margin-bottom:10px;color:var(--text);">
+            <input id="logAutoRefresh" type="checkbox" checked /> 在日志页面时每 3 秒自动刷新
+          </label>
+
+          <div id="logViewer" class="mono" style="background:#020617;border:1px solid var(--border);border-radius:8px;padding:12px;height:460px;overflow-y:auto;white-space:pre-wrap;line-height:1.6;"></div>
+        </div>
+      </section>
+
+      <!-- Tab 6: 系统与更新 -->
       <section id="tab-security" class="hidden">
         <div class="card">
           <h2>在线更新与代理设置</h2>
@@ -474,9 +532,10 @@
 
     function switchTab(name) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
-      ['overview', 'tasks', 'schedule', 'baidu', 'security'].forEach(t => {
+      ['overview', 'tasks', 'schedule', 'baidu', 'logs', 'security'].forEach(t => {
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
       });
+      if (name === 'logs') loadLogs();
     }
 
     function toggleTaskFields() {
@@ -617,6 +676,9 @@
           document.getElementById('updProxy').value = d.update.proxy_url || '';
           document.getElementById('updMirror').value = d.update.github_mirror || '';
           document.getElementById('updRepo').value = d.update.repo || 'ztoofar/backup-panel';
+        }
+        if (d.logging && d.logging.level) {
+          document.getElementById('logLevelSelect').value = d.logging.level;
         }
       }
     }
@@ -974,6 +1036,56 @@
       } catch (err) { showToast(err.message); }
     });
 
+    async function loadLogs() {
+      try {
+        const limit = document.getElementById('logLimit').value;
+        const keyword = encodeURIComponent(document.getElementById('logKeyword').value.trim());
+        const level = encodeURIComponent(document.getElementById('logFilterLevel').value);
+        const res = await api(`/api/system/logs?limit=${limit}&keyword=${keyword}&level=${level}`);
+        if (res.level && document.activeElement.id !== 'logLevelSelect') {
+          document.getElementById('logLevelSelect').value = res.level;
+        }
+        const viewer = document.getElementById('logViewer');
+        const atBottom = viewer.scrollHeight - viewer.scrollTop - viewer.clientHeight < 40;
+        if (!res.lines.length) {
+          viewer.innerHTML = '<span class="muted">暂无匹配的日志记录</span>';
+        } else {
+          viewer.innerHTML = res.lines.map(line => {
+            let color = '#cbd5e1';
+            if (line.includes(' ERROR ')) color = '#f87171';
+            else if (line.includes(' WARN ')) color = '#fbbf24';
+            else if (line.includes(' INFO ')) color = '#38bdf8';
+            else if (line.includes(' DEBUG ') || line.includes(' TRACE ')) color = '#94a3b8';
+            return `<div style="color:${color}">${escapeHtml(line)}</div>`;
+          }).join('');
+        }
+        if (atBottom) viewer.scrollTop = viewer.scrollHeight;
+      } catch (e) {
+        if (e.message !== '请先登录') showToast(e.message);
+      }
+    }
+
+    async function saveLogLevel() {
+      const level = document.getElementById('logLevelSelect').value;
+      try {
+        const res = await api('/api/system/logs/level', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ level })
+        });
+        showToast(res.message || '日志级别已更新');
+        loadLogs();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function clearLogs() {
+      try {
+        const res = await api('/api/system/logs/clear', { method: 'POST' });
+        showToast(res.message || '已清空');
+        loadLogs();
+      } catch (e) { showToast(e.message); }
+    }
+
     async function initApp() {
       try {
         const me = await api('/api/auth/me');
@@ -983,6 +1095,8 @@
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = setInterval(() => {
             if (currentData?.is_running) loadDashboard();
+            const logsVisible = !document.getElementById('tab-logs').classList.contains('hidden');
+            if (logsVisible && document.getElementById('logAutoRefresh').checked) loadLogs();
           }, 3000);
         } else {
           showLogin();

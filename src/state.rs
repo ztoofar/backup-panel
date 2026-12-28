@@ -4,6 +4,7 @@ use tokio::sync::RwLock;
 
 use crate::auth::SessionStore;
 use crate::config::{AppConfig, DataStore, RunRecord};
+use crate::logger::LogManager;
 
 pub struct AppState {
     pub store: DataStore,
@@ -11,16 +12,23 @@ pub struct AppState {
     pub history: RwLock<Vec<RunRecord>>,
     pub sessions: SessionStore,
     pub is_running: AtomicBool,
+    pub logger: LogManager,
 }
 
 impl AppState {
-    pub fn new(store: DataStore, config: AppConfig, history: Vec<RunRecord>) -> Arc<Self> {
+    pub fn new(
+        store: DataStore,
+        config: AppConfig,
+        history: Vec<RunRecord>,
+        logger: LogManager,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             config: RwLock::new(config),
             history: RwLock::new(history),
             sessions: SessionStore::new(),
             is_running: AtomicBool::new(false),
+            logger,
         })
     }
 

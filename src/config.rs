@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub wechat: WechatConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub logging: LogConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +117,24 @@ impl Default for UpdateConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+}
+
+fn default_log_level() -> String {
+    "info".into()
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BaiduToken {
     pub access_token: String,
     pub refresh_token: String,
@@ -210,6 +230,7 @@ impl AppConfig {
                 webhook_url: String::new(),
             },
             update: UpdateConfig::default(),
+            logging: LogConfig::default(),
         }
     }
 }

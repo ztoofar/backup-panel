@@ -1,5 +1,5 @@
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State},
+    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -59,6 +59,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/system/update/config", put(update_updater_config))
         .route("/api/system/update/check", post(check_system_update))
         .route("/api/system/update/apply", post(apply_system_update))
+        // 日志级别与实时日志
+        .route("/api/system/logs", get(get_system_logs))
+        .route("/api/system/logs/level", put(set_log_level))
+        .route("/api/system/logs/clear", post(clear_system_logs))
         .with_state(state)
 }
 
@@ -245,6 +249,7 @@ async fn get_dashboard(
         "baidu_status": baidu_status,
         "wechat": cfg.wechat,
         "update": cfg.update,
+        "logging": cfg.logging,
         "backup_files": files,
         "history": history
     })))
@@ -689,4 +694,69 @@ async fn apply_system_update(
         "message": format!("已更新至 v{}，服务正在重启，请稍候...", info.latest_version),
         "update": info
     })))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    limit: Option<usize>,
+    keyword: Option<String>,
+    level: Option<String>,
+}
+
+async fn get_system_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<LogQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let current_level = state.config.read().await.logging.level.clone();
+    let lines = state.logger.buffer.query(
+        q.limit.unwrap_or(200),
+        q.keyword.as_deref(),
+        q.level.as_deref(),
+    );
+    Ok(Json(json!({
+        "level": current_level,
+        "count": lines.len(),
+        "lines": lines
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetLogLevelReq {
+    level: String,
+}
+
+async fn set_log_level(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetLogLevelReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    let normalized = state
+        .logger
+        .set_level(&req.level)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let mut cfg = state.config.write().await;
+    cfg.logging.level = normalized.clone();
+    state
+        .store
+        .save_config(&cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "level": normalized,
+        "message": format!("日志级别已设置为 {normalized} 并即时生效")
+    })))
+}
+
+async fn clear_system_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    ensure_auth(&state, &headers).await?;
+    state.logger.buffer.clear();
+    Ok(Json(json!({ "ok": true, "message": "日志缓冲已清空" })))
 }
