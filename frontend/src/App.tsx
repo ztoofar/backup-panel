@@ -116,14 +116,15 @@ export default function App() {
   const primaryColor = isDark ? '#22d3ee' : '#0891b2';
 
   const menuItems = [
-    { key: 'overview', icon: <DashboardOutlined />, label: '系统概览' },
-    { key: 'tasks', icon: <FolderOutlined />, label: '备份任务' },
-    { key: 'schedule', icon: <ScheduleOutlined />, label: '定时与通知' },
-    { key: 'baidu', icon: <CloudUploadOutlined />, label: '百度网盘' },
-    { key: 'logs', icon: <FileTextOutlined />, label: '运行日志' },
-    { key: 'system', icon: <SettingOutlined />, label: '系统与更新' },
+    { key: 'overview', icon: <DashboardOutlined />, label: '系统概览', sub: '运行状态、快捷备份与执行历史' },
+    { key: 'tasks', icon: <FolderOutlined />, label: '备份任务', sub: '本地打包、远程 SCP 与自定义命令' },
+    { key: 'schedule', icon: <ScheduleOutlined />, label: '定时与通知', sub: 'Cron 自动调度与企业微信推送' },
+    { key: 'baidu', icon: <CloudUploadOutlined />, label: '百度网盘', sub: 'OAuth 授权、零落盘直传与网盘浏览' },
+    { key: 'logs', icon: <FileTextOutlined />, label: '运行日志', sub: '实时日志流与动态日志级别切换' },
+    { key: 'system', icon: <SettingOutlined />, label: '系统与更新', sub: '端口配置、代理热更新、迁移与安全' },
   ];
 
+  const activeNav = menuItems.find((i) => i.key === activeKey) || menuItems[0];
   const themeLabel = themeMode === 'light' ? '亮色' : themeMode === 'dark' ? '深色' : '极黑';
 
   return (
@@ -132,9 +133,26 @@ export default function App() {
         algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
           colorPrimary: primaryColor,
-          borderRadius: 10,
+          borderRadius: 8,
+          fontFamily:
+            "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif",
           colorBgContainer:
-            themeMode === 'ultra-dark' ? '#060c16' : themeMode === 'dark' ? '#0a1322' : '#ffffff',
+            themeMode === 'ultra-dark' ? '#070d18' : themeMode === 'dark' ? '#0d1728' : '#ffffff',
+        },
+        components: {
+          Table: {
+            headerBg: isDark ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.03)',
+            cellPaddingBlockSM: 10,
+          },
+          Button: {
+            controlHeight: 34,
+          },
+          Input: {
+            controlHeight: 34,
+          },
+          Select: {
+            controlHeight: 34,
+          },
         },
       }}
     >
@@ -174,7 +192,7 @@ export default function App() {
                 <Menu
                   mode="inline"
                   selectedKeys={[activeKey]}
-                  items={menuItems}
+                  items={menuItems.map(({ key, icon, label }) => ({ key, icon, label }))}
                   onClick={({ key }) => setActiveKey(key as NavKey)}
                 />
               </div>
@@ -217,7 +235,7 @@ export default function App() {
               <Menu
                 mode="inline"
                 selectedKeys={[activeKey]}
-                items={menuItems}
+                items={menuItems.map(({ key, icon, label }) => ({ key, icon, label }))}
                 onClick={({ key }) => {
                   setActiveKey(key as NavKey);
                   setDrawerOpen(false);
@@ -234,31 +252,38 @@ export default function App() {
             </Drawer>
 
             <Layout>
-              <Content className="content-area">
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    marginBottom: 16,
-                  }}
-                >
-                  <Space>
-                    <Button
-                      className="mobile-menu-trigger"
-                      icon={<MenuOutlined />}
-                      onClick={() => setDrawerOpen(true)}
-                    />
-                    <span style={{ fontSize: 18, fontWeight: 700 }}>
-                      {menuItems.find((i) => i.key === activeKey)?.label}
-                    </span>
-                    {data?.is_running && <Tag color="processing">任务执行中...</Tag>}
-                  </Space>
-                  <Space>
-                    <Tag>{username}</Tag>
-                  </Space>
-                </div>
+              <header className="page-topbar">
+                <Space size={12} align="center">
+                  <Button
+                    className="mobile-menu-trigger"
+                    icon={<MenuOutlined />}
+                    onClick={() => setDrawerOpen(true)}
+                  />
+                  <div>
+                    <div className="page-topbar-title">{activeNav.label}</div>
+                    <div className="page-topbar-sub">{activeNav.sub}</div>
+                  </div>
+                </Space>
+                <Space size={10} align="center">
+                  {data?.is_running ? (
+                    <Tag color="processing" style={{ margin: 0 }}>
+                      任务执行中
+                    </Tag>
+                  ) : (
+                    <Tag color="success" style={{ margin: 0 }}>
+                      服务正常
+                    </Tag>
+                  )}
+                  <Tooltip title={`切换主题（当前：${themeLabel}）`}>
+                    <Button size="small" icon={<BulbOutlined />} onClick={cycleTheme}>
+                      {themeLabel}
+                    </Button>
+                  </Tooltip>
+                  <Tag style={{ margin: 0 }}>{username}</Tag>
+                </Space>
+              </header>
 
+              <Content className="content-area">
                 {!data ? (
                   <Spin />
                 ) : (

@@ -362,7 +362,7 @@ export default function BaiduPage({ data, onRefresh }: Props) {
   const bs = data.baidu_status;
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <div className="page-stack">
       <Card className="scifi-card" title="百度网盘应用配置与 OAuth 授权">
         <Alert
           type={bs.authorized ? (bs.expired ? 'warning' : 'success') : 'info'}
@@ -398,18 +398,22 @@ export default function BaiduPage({ data, onRefresh }: Props) {
               </Form.Item>
             </Col>
           </Row>
-          <Space wrap size={24}>
-            <Form.Item name="overwrite" label="同名文件直接覆盖（关闭则自动重命名）" valuePropName="checked">
-              <Switch />
-            </Form.Item>
-            <Form.Item
-              name="archive_by_date"
-              label="按日期子目录归档（如 /apps/.../2026-12-28/，防止覆盖历史备份）"
-              valuePropName="checked"
-            >
-              <Switch />
-            </Form.Item>
-          </Space>
+          <Row gutter={16}>
+            <Col xs={24} md={12}>
+              <Form.Item name="overwrite" label="同名文件直接覆盖（关闭则自动重命名）" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item
+                name="archive_by_date"
+                label="按日期子目录归档（如 /apps/.../2026-12-28/）"
+                valuePropName="checked"
+              >
+                <Switch />
+              </Form.Item>
+            </Col>
+          </Row>
           <Space wrap>
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
               保存网盘配置
@@ -449,7 +453,7 @@ export default function BaiduPage({ data, onRefresh }: Props) {
         </Space.Compact>
       </Card>
 
-      <Row gutter={[16, 16]}>
+      <Row gutter={[16, 16]} className="equal-height-row">
         <Col xs={24} lg={12}>
           <Card className="scifi-card" title="方式 A：从本机浏览器拖拽/选择上传">
             <Space direction="vertical" style={{ width: '100%' }} size={12}>
@@ -634,6 +638,6 @@ export default function BaiduPage({ data, onRefresh }: Props) {
           ]}
         />
       </Card>
-    </Space>
+    </div>
   );
 }

@@ -3,11 +3,13 @@ import {
   App,
   Button,
   Card,
+  Col,
   Form,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
+  Row,
   Select,
   Space,
   Switch,
@@ -268,17 +270,23 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
 
           {taskType === 'remote_scp' && (
             <>
-              <Space style={{ width: '100%' }} size={12} align="start">
-                <Form.Item name="host" label="远程主机" rules={[{ required: true }]} style={{ flex: 2 }}>
-                  <Input placeholder="hb.yskm.de" />
-                </Form.Item>
-                <Form.Item name="port" label="SSH 端口" style={{ width: 110 }}>
-                  <InputNumber min={1} max={65535} style={{ width: '100%' }} />
-                </Form.Item>
-                <Form.Item name="user" label="用户名" style={{ width: 120 }}>
-                  <Input placeholder="root" />
-                </Form.Item>
-              </Space>
+              <Row gutter={12}>
+                <Col xs={24} sm={12}>
+                  <Form.Item name="host" label="远程主机" rules={[{ required: true, message: '请输入主机' }]}>
+                    <Input placeholder="hb.yskm.de" />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} sm={6}>
+                  <Form.Item name="port" label="SSH 端口">
+                    <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} sm={6}>
+                  <Form.Item name="user" label="用户名">
+                    <Input placeholder="root" />
+                  </Form.Item>
+                </Col>
+              </Row>
               <Form.Item name="ssh_key_path" label="SSH 私钥路径（可选）">
                 <Input placeholder="/root/.ssh/id_rsa" />
               </Form.Item>

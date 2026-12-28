@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { App, Button, Card, Col, Collapse, Popconfirm, Progress, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
+import { App, Button, Card, Col, Collapse, Popconfirm, Progress, Row, Space, Table, Tag, Typography } from 'antd';
 import {
   CloudUploadOutlined,
   DeleteOutlined,
@@ -91,43 +91,46 @@ export default function OverviewPage({ data, onRefresh }: Props) {
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Row gutter={[16, 16]}>
+    <div className="page-stack">
+      <Row gutter={[16, 16]} className="equal-height-row">
         <Col xs={24} sm={12} lg={8}>
           <Card className="scifi-card">
-            <Statistic
-              title="定时备份调度"
-              value={data.schedule.enabled ? data.schedule.cron_expr : '未启用'}
-              prefix={<ScheduleOutlined />}
-              valueStyle={{ fontSize: 20 }}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <div className="kpi-header">
+              <span className="kpi-label">定时备份调度</span>
+              <span className="kpi-icon-pill"><ScheduleOutlined /></span>
+            </div>
+            <div className="kpi-value">
+              {data.schedule.enabled ? data.schedule.cron_expr : '未启用'}
+            </div>
+            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} className="kpi-meta" style={{ display: 'block' }}>
               下次执行：{data.next_run || '未计划'}
             </Typography.Text>
           </Card>
         </Col>
         <Col xs={24} sm={12} lg={8}>
           <Card className="scifi-card">
-            <Statistic
-              title="已启用备份任务"
-              value={`${enabledTasks} / ${data.tasks.length}`}
-              prefix={<FolderOpenOutlined />}
-              valueStyle={{ fontSize: 20 }}
-            />
-            <Typography.Text type="secondary" className="mono">
+            <div className="kpi-header">
+              <span className="kpi-label">已启用备份任务</span>
+              <span className="kpi-icon-pill"><FolderOpenOutlined /></span>
+            </div>
+            <div className="kpi-value">
+              {enabledTasks} / {data.tasks.length}
+            </div>
+            <Typography.Text type="secondary" className="mono kpi-meta" ellipsis={{ tooltip: true }} style={{ display: 'block' }}>
               目录：{data.backup_dir}
             </Typography.Text>
           </Card>
         </Col>
         <Col xs={24} sm={24} lg={8}>
           <Card className="scifi-card">
-            <Statistic
-              title="百度网盘授权"
-              value={bs.authorized ? (bs.expired ? '待自动刷新' : '已授权') : '未授权'}
-              prefix={<CloudOutlined />}
-              valueStyle={{ fontSize: 20 }}
-            />
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <div className="kpi-header">
+              <span className="kpi-label">百度网盘授权</span>
+              <span className="kpi-icon-pill"><CloudOutlined /></span>
+            </div>
+            <div className="kpi-value">
+              {bs.authorized ? (bs.expired ? '待自动刷新' : '已授权') : '未授权'}
+            </div>
+            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} className="kpi-meta" style={{ display: 'block' }}>
               {bs.authorized
                 ? `剩余约 ${Math.floor(bs.remaining_seconds / 86400)} 天 ${Math.floor((bs.remaining_seconds % 86400) / 3600)} 小时`
                 : '请前往【百度网盘】完成 OAuth 授权'}
@@ -281,6 +284,6 @@ export default function OverviewPage({ data, onRefresh }: Props) {
           ]}
         />
       </Card>
-    </Space>
+    </div>
   );
 }

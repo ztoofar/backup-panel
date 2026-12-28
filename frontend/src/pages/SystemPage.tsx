@@ -212,7 +212,7 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <div className="page-stack">
       <Card
         className="scifi-card"
         title={
@@ -222,22 +222,29 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
           </Space>
         }
       >
-        <Form form={serverForm} layout="inline" onFinish={handleSaveServer} style={{ rowGap: 12 }}>
-          <Form.Item name="host" label="监听地址" rules={[{ required: true }]}>
-            <Input placeholder="0.0.0.0" style={{ width: 160 }} />
-          </Form.Item>
-          <Form.Item
-            name="port"
-            label="监听端口"
-            rules={[{ required: true, message: '请输入端口' }]}
-          >
-            <InputNumber min={1} max={65535} style={{ width: 130 }} />
-          </Form.Item>
-          <Form.Item>
-            <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={savingServer}>
-              保存并重启生效
-            </Button>
-          </Form.Item>
+        <Form form={serverForm} layout="vertical" onFinish={handleSaveServer}>
+          <Row gutter={16} align="bottom">
+            <Col xs={24} sm={10} md={8}>
+              <Form.Item name="host" label="监听地址" rules={[{ required: true }]} style={{ marginBottom: 0 }}>
+                <Input placeholder="0.0.0.0" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={8} md={6}>
+              <Form.Item
+                name="port"
+                label="监听端口"
+                rules={[{ required: true, message: '请输入端口' }]}
+                style={{ marginBottom: 0 }}
+              >
+                <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={6} md={10}>
+              <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={savingServer}>
+                保存并重启生效
+              </Button>
+            </Col>
+          </Row>
         </Form>
         {newPortUrl && (
           <Alert
@@ -318,7 +325,7 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
         )}
       </Card>
 
-      <Row gutter={[16, 16]}>
+      <Row gutter={[16, 16]} className="equal-height-row">
         <Col xs={24} lg={12}>
           <Card className="scifi-card" title="配置迁移（导入 / 导出）">
             <Typography.Paragraph type="secondary" style={{ marginBottom: 14 }}>
@@ -366,6 +373,6 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
           </Card>
         </Col>
       </Row>
-    </Space>
+    </div>
   );
 }
