@@ -16,17 +16,22 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/scheduler/')
+          ) {
             return 'vendor-react';
           }
-          if (id.includes('node_modules/@ant-design/icons')) {
-            return 'vendor-icons';
-          }
-          if (id.includes('node_modules/antd/') || id.includes('node_modules/rc-')) {
+          if (
+            id.includes('node_modules/antd/') ||
+            id.includes('node_modules/@ant-design/') ||
+            id.includes('node_modules/rc-')
+          ) {
             return 'vendor-antd';
           }
         },
