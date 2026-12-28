@@ -27,13 +27,12 @@ export default function LogsPage({ initialLevel, active }: Props) {
         level: filterLevel,
       });
       const res = await apiRequest<{ level: string; lines: string[] }>(`/api/system/logs?${qs}`);
-      setLines(res.lines || []);
+      setLines([...(res.lines || [])].reverse());
       if (res.level) setLevel(res.level);
       requestAnimationFrame(() => {
         const el = terminalRef.current;
-        if (el) {
-          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-          if (nearBottom) el.scrollTop = el.scrollHeight;
+        if (el && el.scrollTop < 40) {
+          el.scrollTop = 0;
         }
       });
     } catch (e) {
