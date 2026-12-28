@@ -8,9 +8,11 @@ import {
   Divider,
   Form,
   Input,
+  InputNumber,
   Popconfirm,
   Progress,
   Row,
+  Select,
   Space,
   Switch,
   Table,
@@ -32,8 +34,6 @@ import {
 import { apiRequest, formatBytes } from '../api/client';
 import { md5Bytes } from '../utils/md5';
 import type { DashboardData, RemoteFileItem, UploadProgress } from '../types';
-
-const CHUNK_SIZE = 4 * 1024 * 1024; // 4MB 分片
 
 interface Props {
   data: DashboardData;
@@ -213,13 +213,18 @@ export default function BaiduPage({ data, onRefresh }: Props) {
   };
 
   const uploadDirectToBaidu = async (file: File, subdir: string) => {
-    const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const chunkSizeMb = [4, 16, 32].includes(data.baidu.chunk_size_mb)
+      ? data.baidu.chunk_size_mb
+      : 4;
+    const chunkSize = chunkSizeMb * 1024 * 1024;
+    const concurrency = Math.max(1, Math.min(8, Number(data.baidu.upload_concurrency) || 3));
+    const totalParts = Math.max(1, Math.ceil(file.size / chunkSize));
     const blockList: string[] = [];
 
-    // 1. 浏览器本地流式切 4MB 计算每片 MD5（不占用服务器磁盘）
+    // 1. 浏览器本地流式切片计算每片 MD5（不占用服务器磁盘）
     for (let i = 0; i < totalParts; i++) {
-      const start = i * CHUNK_SIZE;
-      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const start = i * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
       const slice = file.slice(start, end);
       const buf = await slice.arrayBuffer();
       blockList.push(md5Bytes(new Uint8Array(buf)));
@@ -227,7 +232,7 @@ export default function BaiduPage({ data, onRefresh }: Props) {
       setDirectProgress({
         percent: pct,
         status: 'active',
-        text: `正在本地校验分片 MD5 (${i + 1}/${totalParts})...`,
+        text: `正在本地校验分片 MD5 (${i + 1}/${totalParts}，${chunkSizeMb}MB/片)...`,
       });
     }
 
@@ -247,35 +252,51 @@ export default function BaiduPage({ data, onRefresh }: Props) {
       },
     );
 
-    // 3. 逐片 4MB 内存直转百度网盘
-    let uploadedBefore = 0;
-    for (let i = 0; i < totalParts; i++) {
-      const start = i * CHUNK_SIZE;
-      const end = Math.min(file.size, start + CHUNK_SIZE);
-      const chunk = file.slice(start, end);
-      const chunkSize = end - start;
+    // 3. 多路并发直转百度网盘（实时统计总字节与上传速率）
+    const partLoaded = new Array<number>(totalParts).fill(0);
+    let completedParts = 0;
+    let nextIdx = 0;
+    const startedAt = Date.now();
 
-      await uploadPartXhr(pre.remote_path, pre.uploadid, i, chunk, (loaded) => {
-        const currentTotal = Math.min(file.size, uploadedBefore + loaded);
-        const pct =
-          file.size > 0
-            ? Math.min(96, 12 + Math.round((currentTotal / file.size) * 84))
-            : 95;
-        setDirectProgress({
-          percent: pct,
-          status: 'active',
-          text: `正在直传百度网盘：分片 ${i + 1}/${totalParts} (${formatBytes(currentTotal)} / ${formatBytes(file.size)})`,
-        });
-      });
-
-      uploadedBefore += chunkSize;
-      const pct = Math.min(96, 12 + Math.round(((i + 1) / totalParts) * 84));
+    const updateProgressText = () => {
+      const totalLoaded = Math.min(
+        file.size,
+        partLoaded.reduce((acc, v) => acc + v, 0),
+      );
+      const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+      const speed = formatBytes(Math.round(totalLoaded / elapsedSec)) + '/s';
+      const pct =
+        file.size > 0
+          ? Math.min(96, 12 + Math.round((totalLoaded / file.size) * 84))
+          : 95;
       setDirectProgress({
         percent: pct,
         status: 'active',
-        text: `已完成分片 ${i + 1}/${totalParts} (${formatBytes(uploadedBefore)} / ${formatBytes(file.size)})`,
+        text: `并发直传中 (${concurrency}路 · ${completedParts}/${totalParts}片) · ${formatBytes(totalLoaded)} / ${formatBytes(file.size)} · ${speed}`,
       });
-    }
+    };
+
+    const workerCount = Math.min(concurrency, totalParts);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= totalParts) break;
+        const start = idx * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const chunk = file.slice(start, end);
+        const expectedLen = end - start;
+
+        await uploadPartXhr(pre.remote_path, pre.uploadid, idx, chunk, (loaded) => {
+          partLoaded[idx] = Math.min(expectedLen, loaded);
+          updateProgressText();
+        });
+        partLoaded[idx] = expectedLen;
+        completedParts += 1;
+        updateProgressText();
+      }
+    });
+
+    await Promise.all(workers);
 
     // 4. 合并文件
     setDirectProgress({ percent: 98, status: 'active', text: '正在百度网盘合并文件...' });
@@ -397,6 +418,22 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                 <Input placeholder="/apps/homebackup/" />
               </Form.Item>
             </Col>
+            <Col xs={24} md={12}>
+              <Form.Item name="chunk_size_mb" label="分片大小（普通用户选 4MB，会员可选 16/32MB）">
+                <Select
+                  options={[
+                    { value: 4, label: '4 MB（普通用户 / 通用默认）' },
+                    { value: 16, label: '16 MB（普通会员）' },
+                    { value: 32, label: '32 MB（超级会员 SVIP）' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item name="upload_concurrency" label="并发上传分片数（建议 3~4 路）">
+                <InputNumber min={1} max={8} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
           </Row>
           <Row gutter={16}>
             <Col xs={24} md={12}>
@@ -489,7 +526,9 @@ export default function BaiduPage({ data, onRefresh }: Props) {
                 <p className="ant-upload-text">
                   {uploadingBrowser ? '正在直传百度网盘，请勿关闭页面...' : '点击或拖拽文件到此区域直传网盘'}
                 </p>
-                <p className="ant-upload-hint">浏览器本地 4MB 切片直传，不占用服务器磁盘空间</p>
+                <p className="ant-upload-hint">
+                  浏览器本地切片多路并发直传（当前 {data.baidu.chunk_size_mb || 4}MB × {data.baidu.upload_concurrency || 3} 并发），不占用服务器磁盘
+                </p>
               </Upload.Dragger>
 
               {directProgress && (

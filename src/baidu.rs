@@ -6,15 +6,29 @@ use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use walkdir::WalkDir;
 
 use crate::config::{BaiduConfig, BaiduToken, DataStore, UploadFileResult};
 use crate::state::{AppState, UploadProgress};
 
-const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB 分片
+pub fn effective_chunk_size(cfg: &BaiduConfig) -> usize {
+    let mb = match cfg.chunk_size_mb {
+        16 => 16,
+        32 => 32,
+        _ => 4,
+    };
+    mb * 1024 * 1024
+}
+
+pub fn effective_concurrency(cfg: &BaiduConfig) -> usize {
+    cfg.upload_concurrency.clamp(1, 8)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteFileItem {
@@ -183,7 +197,7 @@ pub fn token_status(store: &DataStore) -> Value {
     }
 }
 
-fn scan_file_chunks_md5(path: &Path) -> Result<(u64, Vec<String>), String> {
+fn scan_file_chunks_md5(path: &Path, chunk_size: usize) -> Result<(u64, Vec<String>), String> {
     let mut file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
     let size = file
         .metadata()
@@ -191,11 +205,11 @@ fn scan_file_chunks_md5(path: &Path) -> Result<(u64, Vec<String>), String> {
         .len();
 
     let mut block_md5s = Vec::new();
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; chunk_size];
 
     loop {
         let mut read_total = 0;
-        while read_total < CHUNK_SIZE {
+        while read_total < chunk_size {
             let n = file
                 .read(&mut buf[read_total..])
                 .map_err(|e| format!("读取文件分片失败: {e}"))?;
@@ -222,15 +236,15 @@ fn scan_file_chunks_md5(path: &Path) -> Result<(u64, Vec<String>), String> {
     Ok((size, block_md5s))
 }
 
-fn read_chunk_at(path: &Path, part_index: usize) -> Result<Vec<u8>, String> {
+fn read_chunk_at(path: &Path, part_index: usize, chunk_size: usize) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let offset = (part_index as u64) * (CHUNK_SIZE as u64);
+    let offset = (part_index as u64) * (chunk_size as u64);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("定位分片偏移失败: {e}"))?;
 
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; chunk_size];
     let mut read_total = 0;
-    while read_total < CHUNK_SIZE {
+    while read_total < chunk_size {
         let n = file
             .read(&mut buf[read_total..])
             .map_err(|e| format!("读取分片数据失败: {e}"))?;
@@ -459,12 +473,15 @@ pub async fn upload_single_file(
         .await;
     }
 
+    let chunk_size = effective_chunk_size(cfg);
+    let concurrency = effective_concurrency(cfg);
     let token = get_valid_token(cfg, state).await?;
     let local_owned = local_path.to_path_buf();
 
-    let (size, block_list) = tokio::task::spawn_blocking(move || scan_file_chunks_md5(&local_owned))
-        .await
-        .map_err(|e| format!("扫描文件任务异常: {e}"))??;
+    let (size, block_list) =
+        tokio::task::spawn_blocking(move || scan_file_chunks_md5(&local_owned, chunk_size))
+            .await
+            .map_err(|e| format!("扫描文件任务异常: {e}"))??;
 
     let total_parts = block_list.len();
     if let Some(t) = tracker {
@@ -477,7 +494,10 @@ pub async fn upload_single_file(
             0,
             size,
             10,
-            format!("正在预创建文件（共 {total_parts} 个分片）..."),
+            format!(
+                "正在预创建文件（{}MB 分片 × {total_parts}，{concurrency} 并发）...",
+                chunk_size / (1024 * 1024)
+            ),
         )
         .await;
     }
@@ -493,48 +513,85 @@ pub async fn upload_single_file(
     )
     .await?;
 
-    let mut failed_parts = Vec::new();
-    let mut done_parts = 0usize;
-    let mut done_bytes = 0u64;
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let done_parts = Arc::new(AtomicUsize::new(0));
+    let done_bytes = Arc::new(AtomicU64::new(0));
+    let mut join_set: JoinSet<(usize, Result<(), String>)> = JoinSet::new();
 
     for part_idx in 0..total_parts {
-        let p = local_path.to_path_buf();
-        let chunk = tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx))
+        let permit = sem
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(|e| format!("读取分片任务异常: {e}"))??;
-        let chunk_len = chunk.len() as u64;
+            .map_err(|e| format!("并发信号量异常: {e}"))?;
+        let p = local_path.to_path_buf();
+        let client_cloned = client.clone();
+        let remote_owned = remote_path.to_string();
+        let uploadid_owned = uploadid.clone();
+        let token_owned = token.access_token.clone();
+        let file_name_owned = file_name.clone();
+        let tracker_cloned = tracker.cloned();
+        let done_parts_c = done_parts.clone();
+        let done_bytes_c = done_bytes.clone();
 
-        info!("正在上传 {remote_path} 分片 {}/{total_parts}", part_idx + 1);
-        if let Err(e) = upload_part(
-            client,
-            remote_path,
-            &uploadid,
-            part_idx,
-            chunk,
-            &token.access_token,
-        )
-        .await
-        {
-            error!("{e}");
-            failed_parts.push(part_idx);
-        } else {
-            done_parts += 1;
-            done_bytes = (done_bytes + chunk_len).min(size);
-            if let Some(t) = tracker {
-                let pct = 10 + ((done_parts * 85) / total_parts.max(1)) as u8;
-                t.update(
-                    &file_name,
-                    remote_path,
-                    "uploading",
-                    done_parts,
-                    total_parts,
-                    done_bytes,
-                    size,
-                    pct.min(95),
-                    format!("分片上传中 {done_parts}/{total_parts}"),
-                )
-                .await;
+        join_set.spawn(async move {
+            let _permit = permit;
+            let chunk = match tokio::task::spawn_blocking(move || {
+                read_chunk_at(&p, part_idx, chunk_size)
+            })
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return (part_idx, Err(e)),
+                Err(e) => return (part_idx, Err(format!("读取分片任务异常: {e}"))),
+            };
+            let chunk_len = chunk.len() as u64;
+            info!(
+                "正在并发上传 {remote_owned} 分片 {}/{total_parts}",
+                part_idx + 1
+            );
+            let res = upload_part(
+                &client_cloned,
+                &remote_owned,
+                &uploadid_owned,
+                part_idx,
+                chunk,
+                &token_owned,
+            )
+            .await;
+
+            if res.is_ok() {
+                let dp = done_parts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let db = (done_bytes_c.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len).min(size);
+                if let Some(t) = tracker_cloned {
+                    let pct = 10 + ((dp * 85) / total_parts.max(1)) as u8;
+                    t.update(
+                        &file_name_owned,
+                        &remote_owned,
+                        "uploading",
+                        dp,
+                        total_parts,
+                        db,
+                        size,
+                        pct.min(95),
+                        format!("并发上传分片 {dp}/{total_parts} ({concurrency} 路)"),
+                    )
+                    .await;
+                }
             }
+            (part_idx, res)
+        });
+    }
+
+    let mut failed_parts = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((_, Ok(()))) => {}
+            Ok((idx, Err(e))) => {
+                error!("{e}");
+                failed_parts.push(idx);
+            }
+            Err(e) => return Err(format!("分片上传协程异常: {e}")),
         }
     }
 
@@ -547,10 +604,10 @@ pub async fn upload_single_file(
         let mut still_failed = Vec::new();
         for part_idx in failed_parts {
             let p = local_path.to_path_buf();
-            let chunk = tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx))
-                .await
-                .map_err(|e| format!("补传读取分片失败: {e}"))??;
-            let chunk_len = chunk.len() as u64;
+            let chunk =
+                tokio::task::spawn_blocking(move || read_chunk_at(&p, part_idx, chunk_size))
+                    .await
+                    .map_err(|e| format!("补传读取分片失败: {e}"))??;
 
             if upload_part(
                 client,
@@ -564,9 +621,6 @@ pub async fn upload_single_file(
             .is_err()
             {
                 still_failed.push(part_idx);
-            } else {
-                done_parts += 1;
-                done_bytes = (done_bytes + chunk_len).min(size);
             }
         }
         if !still_failed.is_empty() {

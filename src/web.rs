@@ -56,11 +56,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/baidu/remote-files/delete", post(delete_baidu_remote_file))
         .route("/api/baidu/upload-local-path", post(upload_local_path))
         .route("/api/baidu/upload-progress/{id}", get(get_upload_progress))
-        // 浏览器直传百度网盘（不落盘服务器，4MB 分片内存直转）
+        // 浏览器直传百度网盘（不落盘服务器，支持 4/16/32MB 分片内存直转）
         .route("/api/baidu/direct/precreate", post(direct_precreate_handler))
         .route(
             "/api/baidu/direct/part",
-            post(direct_upload_part_handler).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            post(direct_upload_part_handler).layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
         )
         .route("/api/baidu/direct/create", post(direct_create_handler))
         .route(

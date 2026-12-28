@@ -30,6 +30,8 @@ export interface BaiduConfig {
   remote_base_path: string;
   overwrite: boolean;
   archive_by_date: boolean;
+  chunk_size_mb: number;
+  upload_concurrency: number;
 }
 
 export interface RemoteFileItem {

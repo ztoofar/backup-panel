@@ -94,6 +94,20 @@ pub struct BaiduConfig {
     /// 是否按日期子目录归档（如 /apps/homebackup/2026-12-28/）
     #[serde(default)]
     pub archive_by_date: bool,
+    /// 单分片大小（MB）：4（普通用户）、16（普通会员）、32（SVIP）
+    #[serde(default = "default_chunk_size_mb")]
+    pub chunk_size_mb: u32,
+    /// 分片并发上传数（1~8，默认 3）
+    #[serde(default = "default_upload_concurrency")]
+    pub upload_concurrency: usize,
+}
+
+fn default_chunk_size_mb() -> u32 {
+    4
+}
+
+fn default_upload_concurrency() -> usize {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +254,8 @@ impl AppConfig {
                 remote_base_path: "/apps/homebackup/".into(),
                 overwrite: true,
                 archive_by_date: false,
+                chunk_size_mb: 4,
+                upload_concurrency: 3,
             },
             wechat: WechatConfig {
                 enabled: false,
