@@ -27,9 +27,15 @@ jobs:
 
       - name: Build frontend
         working-directory: frontend
+        shell: bash
         run: |
           npm ci
-          npm run build
+          set -o pipefail
+          npm run build 2>&1 | tee build.log
+          if grep -qi "Circular chunk" build.log; then
+            echo "::error::检测到 Vite Circular chunk 循环依赖警告，已中止发布！"
+            exit 1
+          fi
 
       - name: Install musl-tools
         run: |
