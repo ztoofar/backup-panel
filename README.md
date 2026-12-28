@@ -1,6 +1,6 @@
 # Rust 服务器备份 & 百度网盘管理面板 (`backup-panel`)
 
-基于原有的 `backup_1.sh` 和 `baidu.py` 逻辑重构的单二进制 Rust Web 管理面板，零外部运行时依赖，适合直接部署到 Linux 服务器（支持 `amd64` / `arm64`）。
+基于原有的 `backup_1.sh` 和 `baidu.py` 逻辑重构的单二进制 Rust Web 管理面板，零外部运行时依赖，适合直接部署到 Linux 服务器（当前提供 `amd64` 静态预编译包）。
 
 ## 核心特性
 
