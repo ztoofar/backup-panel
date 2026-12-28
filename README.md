@@ -50,7 +50,7 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/ztoofar/backup
 - `--version v0.1.0`：指定安装特定版本（默认安装最新 Release）
 - `--uninstall`：卸载服务与二进制程序（保留 `data/` 配置与历史数据）
 
-> 通过 `--proxy` 或 `--gh-proxy` 安装时，脚本会自动将代理写入 `systemd` 服务环境变量，面板首次启动后【系统与更新】会自动继承该代理用于后续在线更新。
+> `--proxy` 和 `--gh-proxy` 仅用于安装阶段下载程序，**不会写入系统服务环境变量**。如需在面板内通过代理在线更新，请在面板【系统与更新】中单独配置。
 
 ---
 

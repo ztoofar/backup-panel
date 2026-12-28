@@ -173,8 +173,6 @@ ExecStart=${INSTALL_DIR}/backup-panel
 Environment=PANEL_LISTEN=0.0.0.0:${PORT}
 Environment=PANEL_DATA_DIR=${INSTALL_DIR}/data
 Environment=RUST_LOG=info
-$( [[ -n "$PROXY_URL" ]] && echo "Environment=PANEL_UPDATE_PROXY=${PROXY_URL}" )
-$( [[ -n "$GH_PROXY" ]] && echo "Environment=PANEL_GH_PROXY=${GH_PROXY}" )
 Restart=always
 RestartSec=2
 
