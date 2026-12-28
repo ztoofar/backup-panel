@@ -97,6 +97,11 @@ export default function SystemPage({ data, onRefresh, onLogout }: Props) {
         body: JSON.stringify(cfg),
       });
       setCheckResult(res.update);
+      if (res.update.has_update) {
+        message.info(`发现新版本 v${res.update.latest_version}，可点击按钮立即更新`);
+      } else {
+        message.success(`当前已是最新版本 v${res.update.current_version}`);
+      }
     } catch (e) {
       message.error(e instanceof Error ? e.message : '检查更新失败');
     } finally {

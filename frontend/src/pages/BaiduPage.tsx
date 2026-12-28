@@ -91,6 +91,7 @@ export default function BaiduPage({ data, onRefresh }: Props) {
     try {
       const res = await apiRequest<{ auth_url: string }>('/api/baidu/auth-url');
       setAuthUrl(res.auth_url);
+      message.success('已生成百度授权链接，请在页面或新窗口完成授权');
       window.open(res.auth_url, '_blank');
     } catch (e) {
       message.error(e instanceof Error ? e.message : '获取授权链接失败');

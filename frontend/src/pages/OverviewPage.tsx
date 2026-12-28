@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { App, Button, Card, Col, Collapse, Progress, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
 import {
   CloudUploadOutlined,
@@ -20,7 +21,11 @@ interface Props {
 
 export default function OverviewPage({ data, onRefresh }: Props) {
   const { message } = App.useApp();
+  const [busyBtn, setBusyBtn] = useState<string | null>(null);
+
   const triggerBackup = async (uploadBaidu: boolean) => {
+    const key = uploadBaidu ? 'backup_upload' : 'backup_only';
+    setBusyBtn(key);
     try {
       await apiRequest('/api/run/backup', {
         method: 'POST',
@@ -31,17 +36,27 @@ export default function OverviewPage({ data, onRefresh }: Props) {
       onRefresh();
     } catch (e) {
       message.error(e instanceof Error ? e.message : '启动失败');
+    } finally {
+      setBusyBtn(null);
     }
   };
 
   const triggerUploadDir = async () => {
+    setBusyBtn('upload_dir');
     try {
       await apiRequest('/api/run/upload-backup-dir', { method: 'POST' });
       message.success('已启动百度网盘目录上传任务...');
       onRefresh();
     } catch (e) {
       message.error(e instanceof Error ? e.message : '启动失败');
+    } finally {
+      setBusyBtn(null);
     }
+  };
+
+  const handleManualRefresh = () => {
+    onRefresh();
+    message.success('已刷新面板状态');
   };
 
   const enabledTasks = data.tasks.filter((t) => t.enabled).length;
@@ -110,7 +125,7 @@ export default function OverviewPage({ data, onRefresh }: Props) {
         className="scifi-card"
         title="快捷操作"
         extra={
-          <Button icon={<ReloadOutlined />} size="small" onClick={onRefresh}>
+          <Button icon={<ReloadOutlined />} size="small" onClick={handleManualRefresh}>
             刷新状态
           </Button>
         }
@@ -119,21 +134,24 @@ export default function OverviewPage({ data, onRefresh }: Props) {
           <Button
             type="primary"
             icon={<PlayCircleOutlined />}
-            disabled={data.is_running}
+            loading={busyBtn === 'backup_upload'}
+            disabled={data.is_running || busyBtn !== null}
             onClick={() => triggerBackup(true)}
           >
             立即备份并上传网盘
           </Button>
           <Button
             icon={<PlayCircleOutlined />}
-            disabled={data.is_running}
+            loading={busyBtn === 'backup_only'}
+            disabled={data.is_running || busyBtn !== null}
             onClick={() => triggerBackup(false)}
           >
             仅执行本地/远程备份
           </Button>
           <Button
             icon={<CloudUploadOutlined />}
-            disabled={data.is_running}
+            loading={busyBtn === 'upload_dir'}
+            disabled={data.is_running || busyBtn !== null}
             onClick={triggerUploadDir}
           >
             仅上传备份目录到网盘

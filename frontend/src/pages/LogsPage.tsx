@@ -111,7 +111,14 @@ export default function LogsPage({ initialLevel, active }: Props) {
           <Button size="small" type="primary" icon={<SaveOutlined />} loading={savingLevel} onClick={handleSaveLevel}>
             即时生效
           </Button>
-          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadLogs()}>
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            onClick={() => {
+              void loadLogs();
+              message.success('日志已刷新');
+            }}
+          >
             刷新
           </Button>
           <Button size="small" danger icon={<ClearOutlined />} onClick={handleClear}>
