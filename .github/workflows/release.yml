@@ -15,6 +15,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
 
       - name: Install musl-tools
         run: |
@@ -34,10 +49,42 @@ jobs:
           chmod +x dist/backup-panel-linux-amd64
           cd dist && sha256sum backup-panel-linux-amd64 > sha256sums.txt
 
+      - name: Extract Release Notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=""
+          if [[ -f CHANGELOG.md ]]; then
+            NOTES="$(awk -v tag="## [${TAG}]" '
+              index($0, tag) == 1 { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md)"
+          fi
+
+          if [[ -n "$(echo "$NOTES" | tr -d '[:space:]')" ]]; then
+            printf '%s\n' "$NOTES" > release_notes.md
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            {
+              echo "### 更新内容"
+              if [[ -n "$PREV_TAG" ]]; then
+                git log "${PREV_TAG}..${TAG}" --pretty=format:"- %s (%h)"
+              else
+                git log -n 20 --pretty=format:"- %s (%h)"
+              fi
+              echo ""
+            } > release_notes.md
+          fi
+          cat release_notes.md
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "Backup Panel ${{ github.ref_name }}"
+          body_path: release_notes.md
           generate_release_notes: true
           files: |
             dist/backup-panel-linux-amd64

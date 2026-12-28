@@ -1,0 +1,218 @@
+import { Button, Card, Col, Collapse, Row, Space, Statistic, Table, Tag, Typography, message } from 'antd';
+import {
+  CloudUploadOutlined,
+  PlayCircleOutlined,
+  ReloadOutlined,
+  ScheduleOutlined,
+  FolderOpenOutlined,
+  CloudOutlined,
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  SyncOutlined,
+} from '@ant-design/icons';
+import { apiRequest, formatBytes } from '../api/client';
+import type { DashboardData, RunRecord } from '../types';
+
+interface Props {
+  data: DashboardData;
+  onRefresh: () => void;
+}
+
+export default function OverviewPage({ data, onRefresh }: Props) {
+  const triggerBackup = async (uploadBaidu: boolean) => {
+    try {
+      await apiRequest('/api/run/backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_baidu: uploadBaidu }),
+      });
+      message.success('已启动备份任务，正在后台执行...');
+      onRefresh();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '启动失败');
+    }
+  };
+
+  const triggerUploadDir = async () => {
+    try {
+      await apiRequest('/api/run/upload-backup-dir', { method: 'POST' });
+      message.success('已启动百度网盘目录上传任务...');
+      onRefresh();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '启动失败');
+    }
+  };
+
+  const enabledTasks = data.tasks.filter((t) => t.enabled).length;
+  const bs = data.baidu_status;
+
+  const statusTag = (st: string) => {
+    if (st === 'success') return <Tag icon={<CheckCircleOutlined />} color="success">成功</Tag>;
+    if (st === 'running') return <Tag icon={<SyncOutlined spin />} color="processing">运行中</Tag>;
+    if (st === 'partial_failed') return <Tag color="warning">部分失败</Tag>;
+    return <Tag icon={<CloseCircleOutlined />} color="error">失败</Tag>;
+  };
+
+  const triggerLabel: Record<string, string> = {
+    schedule: '定时触发',
+    manual: '手动触发',
+    upload_only: '仅上传网盘',
+  };
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Row gutter={[16, 16]}>
+        <Col xs={24} sm={12} lg={8}>
+          <Card className="scifi-card">
+            <Statistic
+              title="定时备份调度"
+              value={data.schedule.enabled ? data.schedule.cron_expr : '未启用'}
+              prefix={<ScheduleOutlined />}
+              valueStyle={{ fontSize: 20 }}
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              下次执行：{data.next_run || '未计划'}
+            </Typography.Text>
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} lg={8}>
+          <Card className="scifi-card">
+            <Statistic
+              title="已启用备份任务"
+              value={`${enabledTasks} / ${data.tasks.length}`}
+              prefix={<FolderOpenOutlined />}
+              valueStyle={{ fontSize: 20 }}
+            />
+            <Typography.Text type="secondary" className="mono">
+              目录：{data.backup_dir}
+            </Typography.Text>
+          </Card>
+        </Col>
+        <Col xs={24} sm={24} lg={8}>
+          <Card className="scifi-card">
+            <Statistic
+              title="百度网盘授权"
+              value={bs.authorized ? (bs.expired ? '待自动刷新' : '已授权') : '未授权'}
+              prefix={<CloudOutlined />}
+              valueStyle={{ fontSize: 20 }}
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {bs.authorized
+                ? `剩余约 ${Math.floor(bs.remaining_seconds / 86400)} 天 ${Math.floor((bs.remaining_seconds % 86400) / 3600)} 小时`
+                : '请前往【百度网盘】完成 OAuth 授权'}
+            </Typography.Text>
+          </Card>
+        </Col>
+      </Row>
+
+      <Card
+        className="scifi-card"
+        title="快捷操作"
+        extra={
+          <Button icon={<ReloadOutlined />} size="small" onClick={onRefresh}>
+            刷新状态
+          </Button>
+        }
+      >
+        <Space wrap>
+          <Button
+            type="primary"
+            icon={<PlayCircleOutlined />}
+            disabled={data.is_running}
+            onClick={() => triggerBackup(true)}
+          >
+            立即备份并上传网盘
+          </Button>
+          <Button
+            icon={<PlayCircleOutlined />}
+            disabled={data.is_running}
+            onClick={() => triggerBackup(false)}
+          >
+            仅执行本地/远程备份
+          </Button>
+          <Button
+            icon={<CloudUploadOutlined />}
+            disabled={data.is_running}
+            onClick={triggerUploadDir}
+          >
+            仅上传备份目录到网盘
+          </Button>
+        </Space>
+      </Card>
+
+      <Card className="scifi-card" title={`当前备份目录文件 (${data.backup_files.length})`}>
+        <Table
+          size="small"
+          rowKey="name"
+          pagination={{ pageSize: 8, hideOnSinglePage: true }}
+          dataSource={data.backup_files}
+          columns={[
+            { title: '文件名', dataIndex: 'name', render: (v: string) => <span className="mono">{v}</span> },
+            { title: '大小', dataIndex: 'size', width: 120, render: (v: number) => formatBytes(v) },
+            { title: '最后修改时间', dataIndex: 'modified', width: 180 },
+          ]}
+        />
+      </Card>
+
+      <Card className="scifi-card" title="最近执行记录">
+        <Table<RunRecord>
+          size="small"
+          rowKey="id"
+          pagination={{ pageSize: 10, hideOnSinglePage: true }}
+          dataSource={data.history}
+          columns={[
+            {
+              title: '开始时间',
+              dataIndex: 'started_at',
+              width: 170,
+              render: (v: string) => <span className="mono">{v.replace('T', ' ').slice(0, 19)}</span>,
+            },
+            {
+              title: '触发方式',
+              dataIndex: 'trigger',
+              width: 110,
+              render: (v: string) => <Tag>{triggerLabel[v] || v}</Tag>,
+            },
+            {
+              title: '状态',
+              dataIndex: 'status',
+              width: 105,
+              render: (v: string) => statusTag(v),
+            },
+            {
+              title: '摘要与执行明细',
+              render: (_, r) => {
+                const lines = [
+                  ...r.task_results.map((t) => `[${t.success ? '✓' : '×'}] ${t.task_name}: ${t.message} (${t.duration_ms}ms)`),
+                  ...r.upload_results.map((u) => `[网盘 ${u.success ? '✓' : '×'}] ${u.remote_path}: ${u.message}`),
+                ];
+                return (
+                  <div>
+                    <div>{r.summary}</div>
+                    {lines.length > 0 && (
+                      <Collapse
+                        ghost
+                        size="small"
+                        items={[
+                          {
+                            key: '1',
+                            label: `查看明细 (${lines.length} 项)`,
+                            children: (
+                              <div className="mono" style={{ whiteSpace: 'pre-wrap' }}>
+                                {lines.join('\n')}
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    )}
+                  </div>
+                );
+              },
+            },
+          ]}
+        />
+      </Card>
+    </Space>
+  );
+}

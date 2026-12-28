@@ -62,12 +62,25 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/ztoofar/backup
 
 ---
 
-## 手动源码编译
+## 手动源码编译与前后端分离开发
+
+### 生产单二进制编译（先构建前端，再嵌入 Rust）
 
 ```bash
 git clone https://github.com/ztoofar/backup-panel.git
 cd backup-panel
+cd frontend && npm ci && npm run build && cd ..
 cargo build --release
+```
+
+### 前后端分离本地开发
+
+```bash
+# 终端 1：启动 Rust API 服务（默认 8080）
+cargo run
+
+# 终端 2：启动 React + Ant Design Vite 开发服务器（自动代理 /api -> 8080）
+cd frontend && npm run dev
 ```
 
 ## 环境变量说明

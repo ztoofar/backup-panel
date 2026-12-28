@@ -1,17 +1,19 @@
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Response},
+    http::{header, HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
 use chrono::{DateTime, Local};
+use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
+use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
@@ -23,11 +25,12 @@ use crate::state::AppState;
 use crate::updater;
 use crate::wechat;
 
-const INDEX_HTML: &str = include_str!("../static/index.html");
+#[derive(RustEmbed)]
+#[folder = "frontend/dist/"]
+struct FrontendAssets;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(index_page))
         // 鉴权
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/login", post(auth_login))
@@ -63,11 +66,56 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/system/logs", get(get_system_logs))
         .route("/api/system/logs/level", put(set_log_level))
         .route("/api/system/logs/clear", post(clear_system_logs))
+        // 前后端分离产物静态托管 + SPA 回退
+        .fallback(serve_frontend)
+        .layer(CorsLayer::very_permissive())
         .with_state(state)
 }
 
-async fn index_page() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn serve_frontend(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    if raw_path.starts_with("api/") {
+        return err_resp(StatusCode::NOT_FOUND, "API 路径不存在").into_response();
+    }
+
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    if let Some(asset) = FrontendAssets::get(path) {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let cache = if path.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (header::CACHE_CONTROL, cache.to_string()),
+            ],
+            asset.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    // SPA 回退到 index.html
+    if let Some(index) = FrontendAssets::get("index.html") {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            index.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    (StatusCode::NOT_FOUND, "Frontend assets not found").into_response()
 }
 
 async fn ensure_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {

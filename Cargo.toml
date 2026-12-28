@@ -1,6 +1,6 @@
 [package]
 name = "backup-panel"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "轻量级服务器自动化备份与百度网盘上传管理面板"
 
@@ -22,6 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2"
 urlencoding = "2"
+rust-embed = "8"
+mime_guess = "2"
+tower-http = { version = "0.6", features = ["cors"] }
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "socks", "native-tls"] }
