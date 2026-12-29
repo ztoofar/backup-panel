@@ -229,12 +229,10 @@ body,
   line-height: 1.2;
 }
 
-/* 主内容区（8pt 基准间距） */
+/* 主内容区（8pt 基准间距，流式全宽紧贴侧边栏） */
 .content-area {
   padding: 24px;
-  max-width: 1360px;
   width: 100%;
-  margin: 0 auto;
 }
 
 .page-stack {

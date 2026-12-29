@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use md5::{Digest, Md5};
 use reqwest::multipart;
 use serde::{Deserialize, Serialize};
@@ -245,7 +246,7 @@ fn scan_file_chunks_md5(
     Ok((size, block_md5s))
 }
 
-fn read_chunk_at(path: &Path, part_index: usize, chunk_size: usize) -> Result<Vec<u8>, String> {
+fn read_chunk_at(path: &Path, part_index: usize, chunk_size: usize) -> Result<Bytes, String> {
     let mut file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
     let offset = (part_index as u64) * (chunk_size as u64);
     file.seek(SeekFrom::Start(offset))
@@ -263,7 +264,7 @@ fn read_chunk_at(path: &Path, part_index: usize, chunk_size: usize) -> Result<Ve
         read_total += n;
     }
     buf.truncate(read_total);
-    Ok(buf)
+    Ok(Bytes::from(buf))
 }
 
 async fn precreate(
@@ -310,14 +311,17 @@ async fn upload_part(
     remote_path: &str,
     uploadid: &str,
     partseq: usize,
-    chunk: Vec<u8>,
+    chunk: Bytes,
     access_token: &str,
 ) -> Result<(), String> {
     let retries = 3;
     let mut last_err = String::new();
+    let chunk_len = chunk.len() as u64;
 
     for attempt in 1..=retries {
-        let part = multipart::Part::bytes(chunk.clone()).file_name("blob");
+        // Bytes::clone 为 O(1) 引用计数共享，避免重试或构造表单时整块拷贝分片数据
+        let body = reqwest::Body::from(chunk.clone());
+        let part = multipart::Part::stream_with_length(body, chunk_len).file_name("blob");
         let form = multipart::Form::new().part("file", part);
 
         let res = client
@@ -870,12 +874,12 @@ pub async fn direct_precreate(
     .await
 }
 
-/// 浏览器直传模式 Step 2：内存直接转发单个 4MB 分片到百度网盘（不写服务器磁盘）
+/// 浏览器直传模式 Step 2：内存直接转发单个分片到百度网盘（零拷贝 Bytes 转发，不写服务器磁盘）
 pub async fn direct_upload_part(
     remote_path: &str,
     uploadid: &str,
     partseq: usize,
-    chunk: Vec<u8>,
+    chunk: Bytes,
     cfg: &BaiduConfig,
     state: &AppState,
 ) -> Result<(), String> {

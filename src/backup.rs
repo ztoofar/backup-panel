@@ -161,6 +161,45 @@ async fn run_command_cancellable(
     }
 }
 
+async fn run_command_cancellable_to_file(
+    mut cmd: Command,
+    dest: &Path,
+    cancel: Option<&CancelToken>,
+) -> Result<std::process::Output, String> {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err(CANCELLED_MSG.into());
+    }
+    let out_file = std::fs::File::create(dest).map_err(|e| format!("创建输出文件失败: {e}"))?;
+    cmd.kill_on_drop(true)
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_file(dest);
+        format!("启动命令失败: {e}")
+    })?;
+
+    let res = match cancel {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(CANCELLED_MSG.into()),
+                res = child.wait_with_output() => {
+                    res.map_err(|e| format!("等待命令执行失败: {e}"))
+                }
+            }
+        }
+        None => child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("等待命令执行失败: {e}")),
+    };
+
+    if res.is_err() || res.as_ref().is_ok_and(|o| !o.status.success()) {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    res
+}
+
 pub async fn execute_single_task(
     task: &BackupTask,
     backup_dir: &Path,
@@ -284,12 +323,13 @@ pub async fn execute_single_task(
                         c
                     };
 
-                    match run_command_cancellable(cmd, cancel).await {
+                    match run_command_cancellable_to_file(cmd, &dest, cancel).await {
                         Ok(out) if out.status.success() => {
-                            match tokio::fs::write(&dest, &out.stdout).await {
-                                Ok(()) => Ok(format!("命令输出已保存 ({} 字节)", out.stdout.len())),
-                                Err(e) => Err(format!("写入命令输出失败: {e}")),
-                            }
+                            let bytes = tokio::fs::metadata(&dest)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            Ok(format!("命令输出已保存 ({bytes} 字节)"))
                         }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -439,7 +479,7 @@ fn build_notice_if_needed(
             String::new()
         };
         let mut lines = vec![
-            "☁️【百度网盘备份上传成功】".to_string(),
+            "【百度网盘备份上传成功】".to_string(),
             format!("触发：{}", trigger_label(trigger)),
             format!("时间：{now_str}"),
             format!("目录：{remote_base_path}"),

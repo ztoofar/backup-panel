@@ -1,5 +1,5 @@
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
@@ -8,13 +8,14 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Local};
+use futures_util::stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
@@ -357,22 +358,43 @@ async fn download_backup_file(
         return err_resp(StatusCode::NOT_FOUND, "文件不存在").into_response();
     }
 
-    match tokio::fs::read(&file_path).await {
-        Ok(bytes) => {
-            let disposition = format!("attachment; filename=\"{}\"", safe_name.replace('"', "_"));
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                    (header::CONTENT_DISPOSITION, disposition),
-                ],
-                bytes,
-            )
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("打开文件失败: {e}"))
                 .into_response()
         }
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("读取文件失败: {e}"))
-            .into_response(),
+    };
+    let file_len = file.metadata().await.map(|m| m.len()).ok();
+
+    // 64KB 分块流式传输，避免大备份文件整块读入内存导致 OOM
+    let chunk_stream = stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((Bytes::from(buf), f)))
+            }
+            Err(e) => Err(e),
+        }
+    });
+
+    let disposition = format!("attachment; filename=\"{}\"", safe_name.replace('"', "_"));
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_DISPOSITION, disposition);
+    if let Some(len) = file_len {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
     }
+
+    builder
+        .body(Body::from_stream(chunk_stream))
+        .unwrap_or_else(|e| {
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("构建响应失败: {e}"))
+                .into_response()
+        })
 }
 
 async fn delete_backup_file(
@@ -870,7 +892,7 @@ async fn direct_upload_part_handler(
         &q.remote_path,
         &q.uploadid,
         q.partseq,
-        body.to_vec(),
+        body,
         &baidu_cfg,
         &state,
     )
