@@ -436,18 +436,27 @@ export default function BaiduPage({ data, onRefresh }: Props) {
             </Col>
           </Row>
           <Row gutter={16}>
-            <Col xs={24} md={12}>
+            <Col xs={24} md={8}>
               <Form.Item name="overwrite" label="同名文件直接覆盖（关闭则自动重命名）" valuePropName="checked">
                 <Switch />
               </Form.Item>
             </Col>
-            <Col xs={24} md={12}>
+            <Col xs={24} md={8}>
               <Form.Item
                 name="archive_by_date"
                 label="按日期子目录归档（如 /apps/.../2026-12-28/）"
                 valuePropName="checked"
               >
                 <Switch />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
+              <Form.Item
+                name="retain_days"
+                label="归档自动保留天数（0 = 不自动清理）"
+                tooltip="开启“按日期子目录归档”且大于 0 时，每次上传成功后自动清理早于该天数的远端日期目录"
+              >
+                <InputNumber min={0} max={3650} style={{ width: '100%' }} placeholder="0 表示永久保留" />
               </Form.Item>
             </Col>
           </Row>

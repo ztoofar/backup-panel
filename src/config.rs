@@ -94,6 +94,9 @@ pub struct BaiduConfig {
     /// 是否按日期子目录归档（如 /apps/homebackup/2026-12-28/）
     #[serde(default)]
     pub archive_by_date: bool,
+    /// 按日期归档时自动保留最近 N 天（0 表示不自动清理）
+    #[serde(default)]
+    pub retain_days: u32,
     /// 单分片大小（MB）：4（普通用户）、16（普通会员）、32（SVIP）
     #[serde(default = "default_chunk_size_mb")]
     pub chunk_size_mb: u32,
@@ -254,6 +257,7 @@ impl AppConfig {
                 remote_base_path: "/apps/homebackup/".into(),
                 overwrite: true,
                 archive_by_date: false,
+                retain_days: 0,
                 chunk_size_mb: 4,
                 upload_concurrency: 3,
             },

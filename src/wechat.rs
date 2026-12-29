@@ -23,6 +23,18 @@ pub async fn send_wechat_notice(client: &reqwest::Client, cfg: &WechatConfig, co
         .await
     {
         Ok(resp) if resp.status().is_success() => {
+            let body = resp.text().await.unwrap_or_default();
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                let errcode = json.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+                if errcode != 0 {
+                    let errmsg = json
+                        .get("errmsg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    error!("企业微信通知业务返回错误 (errcode={errcode}): {errmsg}");
+                    return;
+                }
+            }
             info!("企业微信通知已发送");
         }
         Ok(resp) => {

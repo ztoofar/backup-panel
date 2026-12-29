@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -18,6 +18,7 @@ use crate::state::{AppState, CancelToken};
 use crate::wechat;
 
 const CANCELLED_MSG: &str = "任务已被手动终止";
+const COMMAND_TIMEOUT_SECS: u64 = 3600;
 
 /// RAII 防重入守卫：无论任务正常结束还是意外 panic，Drop 时自动释放运行锁与取消令牌
 struct RunningGuard(Arc<AppState>);
@@ -140,24 +141,32 @@ async fn run_command_cancellable(
         return Err(CANCELLED_MSG.into());
     }
     cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = cmd.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
+    let timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
 
     match cancel {
         Some(token) => {
             tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(CANCELLED_MSG.into()),
-                res = child.wait_with_output() => {
-                    res.map_err(|e| format!("等待命令执行失败: {e}"))
+                res = tokio::time::timeout(timeout, child.wait_with_output()) => {
+                    match res {
+                        Ok(r) => r.map_err(|e| format!("等待命令执行失败: {e}")),
+                        Err(_) => Err(format!("命令执行超时（超过 {} 分钟）已自动终止", COMMAND_TIMEOUT_SECS / 60)),
+                    }
                 }
             }
         }
-        None => child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("等待命令执行失败: {e}")),
+        None => match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(r) => r.map_err(|e| format!("等待命令执行失败: {e}")),
+            Err(_) => Err(format!(
+                "命令执行超时（超过 {} 分钟）已自动终止",
+                COMMAND_TIMEOUT_SECS / 60
+            )),
+        },
     }
 }
 
@@ -171,27 +180,35 @@ async fn run_command_cancellable_to_file(
     }
     let out_file = std::fs::File::create(dest).map_err(|e| format!("创建输出文件失败: {e}"))?;
     cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::piped());
     let child = cmd.spawn().map_err(|e| {
         let _ = std::fs::remove_file(dest);
         format!("启动命令失败: {e}")
     })?;
+    let timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
 
     let res = match cancel {
         Some(token) => {
             tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(CANCELLED_MSG.into()),
-                res = child.wait_with_output() => {
-                    res.map_err(|e| format!("等待命令执行失败: {e}"))
+                res = tokio::time::timeout(timeout, child.wait_with_output()) => {
+                    match res {
+                        Ok(r) => r.map_err(|e| format!("等待命令执行失败: {e}")),
+                        Err(_) => Err(format!("命令执行超时（超过 {} 分钟）已自动终止", COMMAND_TIMEOUT_SECS / 60)),
+                    }
                 }
             }
         }
-        None => child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("等待命令执行失败: {e}")),
+        None => match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(r) => r.map_err(|e| format!("等待命令执行失败: {e}")),
+            Err(_) => Err(format!(
+                "命令执行超时（超过 {} 分钟）已自动终止",
+                COMMAND_TIMEOUT_SECS / 60
+            )),
+        },
     };
 
     if res.is_err() || res.as_ref().is_ok_and(|o| !o.status.success()) {
@@ -603,6 +620,9 @@ pub async fn run_backup_job(
                     }
 
                     upload_fail_count = results.iter().filter(|r| !r.success).count();
+                    if upload_fail_count == 0 && !cancel.is_cancelled() {
+                        baidu::cleanup_old_date_archives(&cfg.baidu, &state).await;
+                    }
                     record.upload_results = results;
                 }
                 Err(e) => {
@@ -758,6 +778,9 @@ pub async fn run_upload_only_job(state: Arc<AppState>) -> Result<String, String>
                 }
                 let ok_count = results.iter().filter(|r| r.success).count();
                 let fail_count = results.len() - ok_count;
+                if fail_count == 0 {
+                    baidu::cleanup_old_date_archives(&cfg.baidu, &state).await;
+                }
                 let upload_notice = build_notice_if_needed(
                     &record.trigger,
                     &[],

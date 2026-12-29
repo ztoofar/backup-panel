@@ -1022,6 +1022,42 @@ pub async fn delete_remote_file(
     }
 }
 
+/// 按日期归档保留策略：自动清理超过 retain_days 天的 YYYY-MM-DD 远端日期目录
+pub async fn cleanup_old_date_archives(cfg: &BaiduConfig, state: &AppState) {
+    if !cfg.archive_by_date || cfg.retain_days == 0 {
+        return;
+    }
+    let today = chrono::Local::now().date_naive();
+    let keep_days = i64::from(cfg.retain_days);
+    let items = match list_remote_files(&cfg.remote_base_path, cfg, state).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("自动清理网盘旧归档时列出目录失败: {e}");
+            return;
+        }
+    };
+
+    for item in items {
+        if item.isdir != 1 {
+            continue;
+        }
+        let Ok(dir_date) = chrono::NaiveDate::parse_from_str(&item.server_filename, "%Y-%m-%d")
+        else {
+            continue;
+        };
+        let age_days = (today - dir_date).num_days();
+        if age_days >= keep_days {
+            match delete_remote_file(&item.path, cfg, state).await {
+                Ok(()) => info!(
+                    "已按保留策略（{} 天）自动清理过期网盘归档目录: {}",
+                    cfg.retain_days, item.path
+                ),
+                Err(e) => warn!("清理过期网盘归档目录失败 ({}): {e}", item.path),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

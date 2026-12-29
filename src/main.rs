@@ -42,7 +42,7 @@ fn handle_cli_args(store: &DataStore) -> bool {
     false
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     let data_dir = std::env::var("PANEL_DATA_DIR").unwrap_or_else(|_| "./data".into());
     let store = DataStore::new(&data_dir).expect("无法创建数据目录");
@@ -66,7 +66,20 @@ async fn main() {
     }
 
     let listen_addr_str = cfg.server.listen_addr.clone();
-    let history = store.load_history();
+    let mut history = store.load_history();
+    let mut recovered_zombies = 0usize;
+    for rec in &mut history {
+        if rec.status == "running" {
+            rec.status = "interrupted".into();
+            rec.finished_at = Some(chrono::Local::now());
+            rec.summary = "服务异常重启导致任务中断".into();
+            recovered_zombies += 1;
+        }
+    }
+    if recovered_zombies > 0 {
+        warn!("启动时自动修正了 {recovered_zombies} 条未完成的僵尸运行记录");
+        let _ = store.save_history(&history);
+    }
     let state = AppState::new(store, cfg, history, log_manager);
 
     // 启动后台 Cron 定时调度器
@@ -85,7 +98,10 @@ async fn main() {
         .await
         .expect("绑定监听端口失败");
 
-    axum::serve(listener, app)
-        .await
-        .expect("HTTP 服务异常退出");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("HTTP 服务异常退出");
 }

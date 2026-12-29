@@ -85,6 +85,13 @@ impl LoginRateLimiter {
     pub async fn record_failure(&self, key: &str) -> Option<i64> {
         let mut map = self.attempts.write().await;
         let now = Utc::now();
+        // 清理已过期的锁定条目并限制容量，防止异常扫描撑爆内存
+        if map.len() >= 256 {
+            map.retain(|_, (_, until)| until.is_some_and(|u| u > now));
+            if map.len() >= 1024 {
+                map.clear();
+            }
+        }
         let entry = map.entry(key.to_string()).or_insert((0, None));
         if let Some(until) = entry.1 {
             if until <= now {

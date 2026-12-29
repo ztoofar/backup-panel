@@ -1,6 +1,6 @@
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -8,15 +8,19 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Local};
+use flate2::read::GzDecoder;
 use futures_util::stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 use crate::auth::{extract_session_token, hash_password, verify_password, SESSION_COOKIE_NAME};
 use crate::backup;
@@ -118,26 +122,52 @@ async fn require_auth_middleware(
     err_resp(StatusCode::UNAUTHORIZED, "未登录或会话已过期").into_response()
 }
 
-async fn serve_frontend(uri: Uri) -> Response {
-    let raw_path = uri.path().trim_start_matches('/');
-    if raw_path.starts_with("api/") {
-        return err_resp(StatusCode::NOT_FOUND, "API 路径不存在").into_response();
-    }
-
-    let path = if raw_path.is_empty() {
-        "index.html"
+fn serve_embedded_asset(path: &str, accept_gzip: bool) -> Option<Response> {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
     } else {
-        raw_path
+        "no-cache"
     };
 
-    if let Some(asset) = FrontendAssets::get(path) {
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let cache = if path.starts_with("assets/") {
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        };
-        return (
+    // 优先使用构建期预压缩的 .gz 资源，节省二进制体积并加速外网首屏
+    let gz_path = format!("{path}.gz");
+    if let Some(gz_asset) = FrontendAssets::get(&gz_path) {
+        if accept_gzip {
+            return Some(
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                        (header::CACHE_CONTROL, cache.to_string()),
+                        (header::CONTENT_ENCODING, "gzip".to_string()),
+                        (header::VARY, "Accept-Encoding".to_string()),
+                    ],
+                    gz_asset.data.into_owned(),
+                )
+                    .into_response(),
+            );
+        }
+        let mut decoder = GzDecoder::new(gz_asset.data.as_ref());
+        let mut plain = Vec::new();
+        if decoder.read_to_end(&mut plain).is_ok() {
+            return Some(
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                        (header::CACHE_CONTROL, cache.to_string()),
+                        (header::VARY, "Accept-Encoding".to_string()),
+                    ],
+                    plain,
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    FrontendAssets::get(path).map(|asset| {
+        (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
@@ -145,19 +175,33 @@ async fn serve_frontend(uri: Uri) -> Response {
             ],
             asset.data.into_owned(),
         )
-            .into_response();
+            .into_response()
+    })
+}
+
+async fn serve_frontend(uri: Uri, headers: HeaderMap) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    if raw_path.starts_with("api/") {
+        return err_resp(StatusCode::NOT_FOUND, "API 路径不存在").into_response();
     }
 
-    if let Some(index) = FrontendAssets::get("index.html") {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-            index.data.into_owned(),
-        )
-            .into_response();
+    let accept_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("gzip"));
+
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    if let Some(resp) = serve_embedded_asset(path, accept_gzip) {
+        return resp;
+    }
+
+    if let Some(resp) = serve_embedded_asset("index.html", accept_gzip) {
+        return resp;
     }
 
     (StatusCode::NOT_FOUND, "Frontend assets not found").into_response()
@@ -167,20 +211,28 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Val
     (status, Json(json!({ "error": msg.into() })))
 }
 
-fn client_key_from_headers(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim) {
-            if !first.is_empty() {
-                return first.to_string();
+fn trust_proxy_headers() -> bool {
+    std::env::var("PANEL_TRUST_PROXY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn client_key_from_request(headers: &HeaderMap, peer: SocketAddr) -> String {
+    if trust_proxy_headers() {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next().map(str::trim) {
+                if !first.is_empty() {
+                    return first.to_string();
+                }
+            }
+        }
+        if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if !real_ip.trim().is_empty() {
+                return real_ip.trim().to_string();
             }
         }
     }
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        if !real_ip.trim().is_empty() {
-            return real_ip.trim().to_string();
-        }
-    }
-    "direct".to_string()
+    peer.ip().to_string()
 }
 
 async fn auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
@@ -208,10 +260,11 @@ struct LoginReq {
 
 async fn auth_login(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    let client_key = client_key_from_headers(&headers);
+    let client_key = client_key_from_request(&headers, peer);
     if let Err(remaining) = state.login_limiter.check_allowed(&client_key).await {
         return err_resp(
             StatusCode::TOO_MANY_REQUESTS,
@@ -302,17 +355,21 @@ async fn auth_change_password(
 }
 
 fn list_backup_files(dir: &str) -> Vec<Value> {
-    let path = PathBuf::from(dir);
-    let Ok(entries) = std::fs::read_dir(&path) else {
+    let root = PathBuf::from(dir);
+    if !root.exists() {
         return Vec::new();
-    };
+    }
 
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
+    for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
             continue;
         }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(rel) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        let rel_name = rel.to_string_lossy().replace('\\', "/");
         let modified = meta
             .modified()
             .ok()
@@ -323,7 +380,7 @@ fn list_backup_files(dir: &str) -> Vec<Value> {
             .unwrap_or_default();
 
         files.push(json!({
-            "name": entry.file_name().to_string_lossy().to_string(),
+            "name": rel_name,
             "size": meta.len(),
             "modified": modified
         }));
@@ -332,28 +389,34 @@ fn list_backup_files(dir: &str) -> Vec<Value> {
     files
 }
 
-fn validate_safe_filename(name: &str) -> Result<String, (StatusCode, Json<Value>)> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-    {
+fn validate_safe_relpath(name: &str) -> Result<PathBuf, (StatusCode, Json<Value>)> {
+    let trimmed = name.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.starts_with('/') {
         return Err(err_resp(StatusCode::BAD_REQUEST, "非法文件名"));
     }
-    Ok(trimmed.to_string())
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&trimmed).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            _ => return Err(err_resp(StatusCode::BAD_REQUEST, "非法文件名")),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "非法文件名"));
+    }
+    Ok(clean)
 }
 
 async fn download_backup_file(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let safe_name = match validate_safe_filename(&name) {
+    let safe_rel = match validate_safe_relpath(&name) {
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
     let backup_dir = state.config.read().await.server.backup_dir.clone();
-    let file_path = PathBuf::from(backup_dir).join(&safe_name);
+    let file_path = PathBuf::from(backup_dir).join(&safe_rel);
     if !file_path.is_file() {
         return err_resp(StatusCode::NOT_FOUND, "文件不存在").into_response();
     }
@@ -380,7 +443,14 @@ async fn download_backup_file(
         }
     });
 
-    let disposition = format!("attachment; filename=\"{}\"", safe_name.replace('"', "_"));
+    let download_name = safe_rel
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "backup.bin".into());
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        download_name.replace('"', "_")
+    );
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -401,16 +471,30 @@ async fn delete_backup_file(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let safe_name = validate_safe_filename(&name)?;
-    let backup_dir = state.config.read().await.server.backup_dir.clone();
-    let file_path = PathBuf::from(backup_dir).join(&safe_name);
+    let safe_rel = validate_safe_relpath(&name)?;
+    let backup_dir = PathBuf::from(state.config.read().await.server.backup_dir.clone());
+    let file_path = backup_dir.join(&safe_rel);
     if !file_path.is_file() {
         return Err(err_resp(StatusCode::NOT_FOUND, "文件不存在"));
     }
     tokio::fs::remove_file(&file_path)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("删除文件失败: {e}")))?;
-    Ok(Json(json!({ "ok": true, "message": format!("已删除 {safe_name}") })))
+
+    // 顺手清理可能变空的子目录（不删除备份根目录本身）
+    let mut parent = file_path.parent();
+    while let Some(dir) = parent {
+        if dir == backup_dir {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+
+    let display_name = safe_rel.to_string_lossy().replace('\\', "/");
+    Ok(Json(json!({ "ok": true, "message": format!("已删除 {display_name}") })))
 }
 
 async fn get_dashboard(
@@ -951,7 +1035,6 @@ async fn upload_browser_file(
     let mut remote_subdir = String::new();
     let mut temp_file_path: Option<PathBuf> = None;
     let mut original_name = String::new();
-    let mut received_bytes: u64 = 0;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -993,7 +1076,6 @@ async fn upload_browser_file(
                         format!("写入临时文件失败: {e}"),
                     )
                 })?;
-                received_bytes += chunk.len() as u64;
             }
             file.flush().await.ok();
             temp_file_path = Some(tmp_path);
