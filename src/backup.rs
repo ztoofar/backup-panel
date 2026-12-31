@@ -42,6 +42,30 @@ fn sanitize_output_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn normalize_exclude_pattern(raw: &str) -> Option<String> {
+    let mut pat = raw.trim().replace('\\', "/");
+    loop {
+        if let Some(rest) = pat.strip_prefix("**/") {
+            pat = rest.to_string();
+        } else if let Some(rest) = pat.strip_prefix("./") {
+            pat = rest.to_string();
+        } else if let Some(rest) = pat.strip_prefix('/') {
+            pat = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    while pat.ends_with('/') {
+        pat.pop();
+    }
+    let pat = pat.trim().to_string();
+    if pat.is_empty() {
+        None
+    } else {
+        Some(pat)
+    }
+}
+
 fn should_exclude(rel_path: &Path, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
@@ -53,16 +77,32 @@ fn should_exclude(rel_path: &Path, patterns: &[String]) -> bool {
         .unwrap_or_default();
 
     for raw in patterns {
-        let pat = raw.trim();
-        if pat.is_empty() {
+        let Some(pat) = normalize_exclude_pattern(raw) else {
             continue;
-        }
+        };
         if let Some(ext) = pat.strip_prefix('*') {
-            if file_name.ends_with(ext) || rel_str.ends_with(ext) {
+            if !ext.is_empty()
+                && (file_name.ends_with(ext)
+                    || rel_str.ends_with(ext)
+                    || (!ext.contains('/') && rel_str.split('/').any(|seg| seg.ends_with(ext))))
+            {
                 return true;
             }
         } else if let Some(prefix) = pat.strip_suffix('*') {
-            if file_name.starts_with(prefix) || rel_str.starts_with(prefix) {
+            if !prefix.is_empty()
+                && (file_name.starts_with(prefix)
+                    || rel_str.starts_with(prefix)
+                    || (!prefix.contains('/')
+                        && rel_str.split('/').any(|seg| seg.starts_with(prefix))))
+            {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if rel_str == pat
+                || rel_str.starts_with(&format!("{pat}/"))
+                || rel_str.ends_with(&format!("/{pat}"))
+                || rel_str.contains(&format!("/{pat}/"))
+            {
                 return true;
             }
         } else if file_name == pat
@@ -96,7 +136,20 @@ fn archive_directory(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "archive".into());
 
-    for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
+    let walker = WalkDir::new(source).into_iter().filter_entry(|entry| {
+        if exclude_patterns.is_empty() {
+            return true;
+        }
+        let Ok(rel) = entry.path().strip_prefix(source) else {
+            return true;
+        };
+        if rel.as_os_str().is_empty() {
+            return true;
+        }
+        !should_exclude(rel, exclude_patterns)
+    });
+
+    for entry in walker.filter_map(|e| e.ok()) {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             drop(tar);
             let _ = std::fs::remove_file(dest_tar_gz);
@@ -107,9 +160,6 @@ fn archive_directory(
             continue;
         };
         if rel.as_os_str().is_empty() {
-            continue;
-        }
-        if !exclude_patterns.is_empty() && should_exclude(rel, exclude_patterns) {
             continue;
         }
         let archive_path = Path::new(&root_name).join(rel);
@@ -891,5 +941,38 @@ mod tests {
             "取消任务耗时过长: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_should_exclude_patterns() {
+        let patterns: Vec<String> = vec![
+            "*.log",
+            "log/",
+            "**/node_modules",
+            "**/__pycache__",
+            "**/.git",
+            "qinglong/ql/dep_cache",
+            "cache*",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert!(should_exclude(Path::new("app/error.log"), &patterns));
+        assert!(should_exclude(Path::new("qinglong/ql/log"), &patterns));
+        assert!(should_exclude(Path::new("qinglong/ql/log/a.txt"), &patterns));
+        assert!(should_exclude(Path::new("a/b/node_modules/pkg/index.js"), &patterns));
+        assert!(should_exclude(Path::new("scripts/__pycache__/a.pyc"), &patterns));
+        assert!(should_exclude(Path::new("repo/.git/HEAD"), &patterns));
+        assert!(should_exclude(Path::new("qinglong/ql/dep_cache"), &patterns));
+        assert!(should_exclude(
+            Path::new("qinglong/ql/dep_cache/python3/lib.so"),
+            &patterns
+        ));
+        assert!(should_exclude(Path::new("a/cache_data/1.bin"), &patterns));
+
+        assert!(!should_exclude(Path::new("qinglong/ql/db/database.sqlite"), &patterns));
+        assert!(!should_exclude(Path::new("qinglong/ql/config/config.sh"), &patterns));
+        assert!(!should_exclude(Path::new("qinglong/ql/deps/sendNotify.js"), &patterns));
     }
 }

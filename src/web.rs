@@ -49,6 +49,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tasks/{id}", put(update_task))
         .route("/api/tasks/{id}", delete(delete_task))
         .route("/api/tasks/{id}/test", post(test_single_task))
+        // SSH 私钥管理（供远程 SCP 任务使用）
+        .route("/api/ssh-keys", get(list_ssh_keys))
+        .route(
+            "/api/ssh-keys/upload",
+            post(upload_ssh_key).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/ssh-keys/{name}", delete(delete_ssh_key))
         // 定时、通知、网盘设置
         .route("/api/settings/schedule", put(update_schedule))
         .route("/api/settings/wechat", put(update_wechat))
@@ -1411,4 +1418,208 @@ async fn clear_system_logs(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.logger.buffer.clear();
     Ok(Json(json!({ "ok": true, "message": "日志缓冲已清空" })))
+}
+
+fn validate_ssh_key_name(raw: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "私钥文件名不能为空且长度不能超过 128",
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "私钥文件名不合法"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "私钥文件名仅支持字母、数字、点、下划线和连字符",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_abs_path(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        })
+        .to_string_lossy()
+        .to_string()
+}
+
+async fn list_ssh_keys(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let dir = state.store.ssh_keys_dir();
+    let mut keys = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") || name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .map(|t| {
+                    let dt: DateTime<Local> = t.into();
+                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                })
+                .unwrap_or_default();
+            keys.push(json!({
+                "name": name,
+                "path": resolve_abs_path(&path),
+                "size": meta.len(),
+                "modified": modified
+            }));
+        }
+    }
+    keys.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Json(json!({ "keys": keys }))
+}
+
+async fn upload_ssh_key(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut custom_name: Option<String> = None;
+    let mut file_name: Option<String> = None;
+    let mut key_bytes: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("解析上传表单失败: {e}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "name" {
+            let text = field
+                .text()
+                .await
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("读取私钥名称失败: {e}")))?;
+            if !text.trim().is_empty() {
+                custom_name = Some(text.trim().to_string());
+            }
+        } else if field_name == "file" {
+            if let Some(fname) = field.file_name() {
+                let base = Path::new(fname)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if !base.is_empty() {
+                    file_name = Some(base.to_string());
+                }
+            }
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("读取私钥文件失败: {e}")))?;
+            key_bytes = Some(bytes.to_vec());
+        } else if field_name == "content" {
+            let text = field
+                .text()
+                .await
+                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("读取私钥内容失败: {e}")))?;
+            if !text.trim().is_empty() {
+                key_bytes = Some(text.into_bytes());
+            }
+        }
+    }
+
+    let raw_bytes = key_bytes.ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "请先选择私钥文件"))?;
+    if raw_bytes.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "私钥文件内容为空"));
+    }
+    if raw_bytes.len() > 256 * 1024 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "私钥文件过大（不能超过 256 KB）",
+        ));
+    }
+
+    let raw_text = String::from_utf8(raw_bytes)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "私钥文件必须为 UTF-8 文本格式"))?;
+    let mut normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "私钥文件内容为空"));
+    }
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+
+    let raw_name = custom_name
+        .or(file_name)
+        .unwrap_or_else(|| "id_ed25519".to_string());
+    let safe_name = validate_ssh_key_name(&raw_name)?;
+
+    let dir = state.store.ssh_keys_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("创建私钥目录失败: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let target = dir.join(&safe_name);
+    let tmp = dir.join(format!(".{safe_name}.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&tmp, normalized.as_bytes())
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("保存私钥失败: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("设置私钥权限 600 失败: {e}"),
+            )
+        })?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("写入私钥文件失败: {e}"),
+        )
+    })?;
+
+    let abs_path = resolve_abs_path(&target);
+    Ok(Json(json!({
+        "ok": true,
+        "name": safe_name,
+        "path": abs_path,
+        "message": format!("SSH 私钥「{safe_name}」已上传并设置 600 权限")
+    })))
+}
+
+async fn delete_ssh_key(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let safe_name = validate_ssh_key_name(&name)?;
+    let target = state.store.ssh_keys_dir().join(&safe_name);
+    if !target.exists() {
+        return Err(err_resp(StatusCode::NOT_FOUND, "私钥文件不存在"));
+    }
+    std::fs::remove_file(&target)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("删除私钥失败: {e}")))?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": format!("SSH 私钥「{safe_name}」已删除")
+    })))
 }

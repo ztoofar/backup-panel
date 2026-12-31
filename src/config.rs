@@ -294,6 +294,10 @@ impl DataStore {
         self.data_dir.join("history.json")
     }
 
+    pub fn ssh_keys_dir(&self) -> PathBuf {
+        self.data_dir.join("ssh_keys")
+    }
+
     pub fn load_or_init_config(&self) -> Result<(AppConfig, Option<String>), String> {
         let path = self.config_path();
         if path.exists() {

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   App,
   Button,
@@ -15,10 +15,18 @@ import {
   Switch,
   Table,
   Tag,
+  Typography,
 } from 'antd';
-import { DeleteOutlined, EditOutlined, ExperimentOutlined, PlusOutlined } from '@ant-design/icons';
-import { apiRequest } from '../api/client';
-import type { BackupTask, TaskResult } from '../types';
+import {
+  DeleteOutlined,
+  EditOutlined,
+  ExperimentOutlined,
+  KeyOutlined,
+  PlusOutlined,
+  UploadOutlined,
+} from '@ant-design/icons';
+import { apiRequest, formatBytes } from '../api/client';
+import type { BackupTask, SshKeyItem, TaskResult } from '../types';
 
 interface Props {
   tasks: BackupTask[];
@@ -31,13 +39,73 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
   const [editing, setEditing] = useState<BackupTask | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [sshKeys, setSshKeys] = useState<SshKeyItem[]>([]);
+  const [loadingKeys, setLoadingKeys] = useState(false);
+  const [uploadingKey, setUploadingKey] = useState(false);
+  const [keyManagerOpen, setKeyManagerOpen] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [form] = Form.useForm();
   const taskType = Form.useWatch('type', form) || 'local_path';
+  const sshKeyPath = Form.useWatch('ssh_key_path', form) || '';
+
+  const loadSshKeys = useCallback(async () => {
+    setLoadingKeys(true);
+    try {
+      const res = await apiRequest<{ keys: SshKeyItem[] }>('/api/ssh-keys');
+      setSshKeys(res.keys || []);
+    } catch {
+      // ignore initial load error
+    } finally {
+      setLoadingKeys(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSshKeys();
+  }, [loadSshKeys]);
+
+  const handleUploadSshKey = async (file: File, autoFillForm: boolean) => {
+    setUploadingKey(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await apiRequest<{ ok: boolean; name: string; path: string; message?: string }>(
+        '/api/ssh-keys/upload',
+        {
+          method: 'POST',
+          body: fd,
+        },
+      );
+      message.success(res.message || `私钥「${res.name}」上传成功`);
+      await loadSshKeys();
+      if (autoFillForm) {
+        form.setFieldValue('ssh_key_path', res.path);
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '私钥上传失败');
+    } finally {
+      setUploadingKey(false);
+    }
+  };
+
+  const handleDeleteSshKey = async (name: string) => {
+    try {
+      const res = await apiRequest<{ ok: boolean; message?: string }>(
+        `/api/ssh-keys/${encodeURIComponent(name)}`,
+        { method: 'DELETE' },
+      );
+      message.success(res.message || '私钥已删除');
+      await loadSshKeys();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '删除私钥失败');
+    }
+  };
 
   const openCreate = () => {
     setEditing(null);
     form.resetFields();
     form.setFieldsValue({ type: 'local_path', enabled: true, port: 22, user: 'root', exclude_text: '' });
+    void loadSshKeys();
     setModalOpen(true);
   };
 
@@ -47,6 +115,7 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
       ...record,
       exclude_text: (record.exclude_patterns || []).join(', '),
     });
+    void loadSshKeys();
     setModalOpen(true);
   };
 
@@ -153,9 +222,20 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
         className="scifi-card"
         title="备份任务管理"
         extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
-            新增任务
-          </Button>
+          <Space>
+            <Button
+              icon={<KeyOutlined />}
+              onClick={() => {
+                void loadSshKeys();
+                setKeyManagerOpen(true);
+              }}
+            >
+              SSH 私钥管理
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+              新增任务
+            </Button>
+          </Space>
         }
       >
         <Table<BackupTask>
@@ -261,9 +341,9 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
               </Form.Item>
               <Form.Item
                 name="exclude_text"
-                label="排除规则（可选，逗号分隔，打包目录时跳过匹配文件/目录）"
+                label="排除规则（可选，逗号或换行分隔，支持目录名、多级路径、*.log、**/xxx）"
               >
-                <Input placeholder="例如：*.log, node_modules, cache, tmp" />
+                <Input placeholder="例如：*.log, log, dep_cache, node_modules, qinglong/ql/repo" />
               </Form.Item>
             </>
           )}
@@ -287,8 +367,44 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
                   </Form.Item>
                 </Col>
               </Row>
-              <Form.Item name="ssh_key_path" label="SSH 私钥路径（可选）">
-                <Input placeholder="/root/.ssh/id_rsa" />
+              <Form.Item
+                label="SSH 私钥路径（可选，可直接上传或选择已上传私钥）"
+                style={{ marginBottom: 16 }}
+              >
+                <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                  <Form.Item name="ssh_key_path" noStyle>
+                    <Input placeholder="/root/.ssh/id_ed25519 或点击下方上传私钥" />
+                  </Form.Item>
+                  <Space wrap>
+                    <Button
+                      size="small"
+                      icon={<UploadOutlined />}
+                      loading={uploadingKey}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      上传私钥文件
+                    </Button>
+                    <Select
+                      size="small"
+                      allowClear
+                      placeholder="选用已上传私钥"
+                      style={{ minWidth: 200 }}
+                      loading={loadingKeys}
+                      value={
+                        sshKeys.some((k) => k.path === sshKeyPath) ? sshKeyPath : undefined
+                      }
+                      options={sshKeys.map((k) => ({
+                        value: k.path,
+                        label: `${k.name} (${formatBytes(k.size)})`,
+                      }))}
+                      onChange={(val) => {
+                        if (val) {
+                          form.setFieldValue('ssh_key_path', val);
+                        }
+                      }}
+                    />
+                  </Space>
+                </Space>
               </Form.Item>
               <Form.Item name="remote_path" label="远程文件路径" rules={[{ required: true }]}>
                 <Input placeholder="/etc/xray-panel/panel.db" />
@@ -306,6 +422,83 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
             <Switch />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) {
+            void handleUploadSshKey(file, modalOpen);
+          }
+        }}
+      />
+
+      <Modal
+        open={keyManagerOpen}
+        title="SSH 私钥管理"
+        onCancel={() => setKeyManagerOpen(false)}
+        footer={null}
+        width={680}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Space style={{ justifyContent: 'space-between', width: '100%' }} wrap>
+            <Typography.Text type="secondary">
+              上传的私钥会自动统一换行符并设置 600 权限，保存在数据目录的 ssh_keys 文件夹下。
+            </Typography.Text>
+            <Button
+              type="primary"
+              size="small"
+              icon={<UploadOutlined />}
+              loading={uploadingKey}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              上传新私钥
+            </Button>
+          </Space>
+          <Table<SshKeyItem>
+            rowKey="name"
+            size="small"
+            loading={loadingKeys}
+            dataSource={sshKeys}
+            pagination={false}
+            locale={{ emptyText: '暂无已上传的 SSH 私钥' }}
+            columns={[
+              { title: '文件名', dataIndex: 'name', width: 150 },
+              {
+                title: '服务器路径',
+                dataIndex: 'path',
+                render: (v: string) => (
+                  <Typography.Text code copyable={{ text: v }}>
+                    {v}
+                  </Typography.Text>
+                ),
+              },
+              {
+                title: '大小',
+                dataIndex: 'size',
+                width: 90,
+                render: (v: number) => formatBytes(v),
+              },
+              { title: '上传时间', dataIndex: 'modified', width: 160 },
+              {
+                title: '操作',
+                width: 80,
+                render: (_, r) => (
+                  <Popconfirm
+                    title={`确认删除私钥「${r.name}」？`}
+                    onConfirm={() => void handleDeleteSshKey(r.name)}
+                  >
+                    <Button size="small" danger icon={<DeleteOutlined />} />
+                  </Popconfirm>
+                ),
+              },
+            ]}
+          />
+        </Space>
       </Modal>
     </>
   );

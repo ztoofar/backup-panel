@@ -72,6 +72,13 @@ export interface BackupFileItem {
   modified: string;
 }
 
+export interface SshKeyItem {
+  name: string;
+  path: string;
+  size: number;
+  modified: string;
+}
+
 export interface TaskResult {
   task_id: string;
   task_name: string;
