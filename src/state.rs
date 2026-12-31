@@ -52,6 +52,22 @@ impl CancelToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupProgress {
+    pub run_id: String,
+    /// "scanning" | "archiving" | "copying" | "scp" | "command" | "uploading" | "done" | "cancelled" | "error"
+    pub phase: String,
+    pub current_task_index: usize,
+    pub total_tasks: usize,
+    pub task_name: String,
+    pub processed_files: usize,
+    pub total_files: usize,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadProgress {
     pub id: String,
     pub file_name: String,
@@ -77,6 +93,8 @@ pub struct AppState {
     pub is_running: AtomicBool,
     /// 当前运行中任务的取消令牌（备份 / 仅上传目录任务）
     pub current_cancel: StdMutex<Option<CancelToken>>,
+    /// 当前运行中备份任务的实时进度
+    pub active_backup: StdMutex<Option<BackupProgress>>,
     pub logger: LogManager,
     pub upload_progress: RwLock<HashMap<String, UploadProgress>>,
     pub active_upload_id: RwLock<Option<String>>,
@@ -107,6 +125,7 @@ impl AppState {
             login_limiter: LoginRateLimiter::new(),
             is_running: AtomicBool::new(false),
             current_cancel: StdMutex::new(None),
+            active_backup: StdMutex::new(None),
             logger,
             upload_progress: RwLock::new(HashMap::new()),
             active_upload_id: RwLock::new(None),
@@ -119,6 +138,16 @@ impl AppState {
         if let Ok(mut guard) = self.current_cancel.lock() {
             *guard = token;
         }
+    }
+
+    pub fn set_active_backup(&self, progress: Option<BackupProgress>) {
+        if let Ok(mut guard) = self.active_backup.lock() {
+            *guard = progress;
+        }
+    }
+
+    pub fn get_active_backup(&self) -> Option<BackupProgress> {
+        self.active_backup.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn cancel_current_job(&self) -> bool {

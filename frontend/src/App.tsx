@@ -131,12 +131,12 @@ export default function App() {
     void checkAuth();
   }, [checkAuth]);
 
-  // 任务运行时每 3 秒自动刷新状态
+  // 任务运行时每 1 秒自动刷新状态与实时进度
   useEffect(() => {
     if (!authenticated || !data?.is_running) return;
     const t = setInterval(() => {
       void loadDashboard();
-    }, 3000);
+    }, 1000);
     return () => clearInterval(t);
   }, [authenticated, data?.is_running, loadDashboard]);
 
@@ -302,7 +302,11 @@ export default function App() {
                   {data?.is_running ? (
                     <>
                       <Tag color="processing" style={{ margin: 0 }}>
-                        任务执行中
+                        {data.active_backup
+                          ? `备份中 ${data.active_backup.percent}%`
+                          : data.active_upload
+                            ? `上传中 ${data.active_upload.percent}%`
+                            : '任务执行中'}
                       </Tag>
                       <TopbarCancelButton onDone={() => void loadDashboard()} />
                     </>

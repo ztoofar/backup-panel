@@ -105,6 +105,20 @@ export interface RunRecord {
   summary: string;
 }
 
+export interface BackupProgress {
+  run_id: string;
+  phase: 'starting' | 'scanning' | 'archiving' | 'copying' | 'scp' | 'command' | 'uploading' | 'done' | 'cancelled' | 'error';
+  current_task_index: number;
+  total_tasks: number;
+  task_name: string;
+  processed_files: number;
+  total_files: number;
+  processed_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface UploadProgress {
   id: string;
   file_name: string;
@@ -124,6 +138,7 @@ export interface DashboardData {
   version: string;
   listen_addr: string;
   is_running: boolean;
+  active_backup: BackupProgress | null;
   active_upload: UploadProgress | null;
   next_run: string | null;
   backup_dir: string;

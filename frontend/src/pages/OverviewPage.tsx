@@ -209,6 +209,19 @@ export default function OverviewPage({ data, onRefresh }: Props) {
             </Popconfirm>
           )}
         </Space>
+        {data.active_backup && (
+          <div style={{ marginTop: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 4 }}>
+              <Typography.Text className="mono">
+                正在备份 ({data.active_backup.current_task_index}/{data.active_backup.total_tasks})：{data.active_backup.task_name}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {data.active_backup.message}
+              </Typography.Text>
+            </div>
+            <Progress percent={data.active_backup.percent} status="active" />
+          </div>
+        )}
         {data.active_upload && (
           <div style={{ marginTop: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>

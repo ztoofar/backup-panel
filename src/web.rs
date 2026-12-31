@@ -521,11 +521,13 @@ async fn get_dashboard(
     let files = list_backup_files(&cfg.server.backup_dir);
     let baidu_status = baidu::token_status(&state.store);
     let active_upload = state.get_active_upload().await;
+    let active_backup = state.get_active_backup();
 
     Ok(Json(json!({
         "version": updater::CURRENT_VERSION,
         "listen_addr": cfg.server.listen_addr,
         "is_running": state.is_running.load(Ordering::SeqCst),
+        "active_backup": active_backup,
         "active_upload": active_upload,
         "next_run": next_run,
         "backup_dir": cfg.server.backup_dir,
@@ -628,7 +630,7 @@ async fn test_single_task(
     };
 
     let _ = tokio::fs::create_dir_all(&backup_dir).await;
-    let result = backup::execute_single_task(&task, &backup_dir, None).await;
+    let result = backup::execute_single_task(&task, &backup_dir, None, None).await;
     Ok(Json(json!({
         "ok": result.success,
         "result": result

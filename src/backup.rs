@@ -14,18 +14,73 @@ use walkdir::WalkDir;
 
 use crate::baidu;
 use crate::config::{BackupTask, BackupTaskKind, RunRecord, TaskResult};
-use crate::state::{AppState, CancelToken};
+use crate::state::{AppState, BackupProgress, CancelToken};
 use crate::wechat;
 
 const CANCELLED_MSG: &str = "任务已被手动终止";
 const COMMAND_TIMEOUT_SECS: u64 = 3600;
 
-/// RAII 防重入守卫：无论任务正常结束还是意外 panic，Drop 时自动释放运行锁与取消令牌
+/// 备份阶段进度上报上下文（可在同步打包线程中直接更新）
+#[derive(Clone)]
+pub struct BackupProgressContext {
+    pub state: Arc<AppState>,
+    pub run_id: String,
+    pub current_task_index: usize,
+    pub total_tasks: usize,
+    pub task_name: String,
+}
+
+impl BackupProgressContext {
+    pub fn update(
+        &self,
+        phase: &str,
+        processed_files: usize,
+        total_files: usize,
+        processed_bytes: u64,
+        total_bytes: u64,
+        task_ratio: f64,
+        message: impl Into<String>,
+    ) {
+        let base = self.current_task_index.saturating_sub(1) as f64;
+        let denom = self.total_tasks.max(1) as f64;
+        let percent = (((base + task_ratio.clamp(0.0, 1.0)) / denom) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        self.state.set_active_backup(Some(BackupProgress {
+            run_id: self.run_id.clone(),
+            phase: phase.to_string(),
+            current_task_index: self.current_task_index,
+            total_tasks: self.total_tasks,
+            task_name: self.task_name.clone(),
+            processed_files,
+            total_files,
+            processed_bytes,
+            total_bytes,
+            percent,
+            message: message.into(),
+        }));
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// RAII 防重入守卫：无论任务正常结束还是意外 panic，Drop 时自动释放运行锁、进度与取消令牌
 struct RunningGuard(Arc<AppState>);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         self.0.set_current_cancel(None);
+        self.0.set_active_backup(None);
         self.0.is_running.store(false, Ordering::SeqCst);
     }
 }
@@ -120,6 +175,7 @@ fn archive_directory(
     dest_tar_gz: &Path,
     exclude_patterns: &[String],
     cancel: Option<&CancelToken>,
+    progress: Option<&BackupProgressContext>,
 ) -> Result<String, String> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err(CANCELLED_MSG.into());
@@ -127,6 +183,49 @@ fn archive_directory(
     if let Some(parent) = dest_tar_gz.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
+
+    // 预扫描统计总文件数和总字节数，用于实时展示打包进度
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    if let Some(p) = progress {
+        p.update("scanning", 0, 0, 0, 0, 0.0, "正在扫描目录文件...");
+        let scan_walker = WalkDir::new(source).into_iter().filter_entry(|entry| {
+            if exclude_patterns.is_empty() {
+                return true;
+            }
+            let Ok(rel) = entry.path().strip_prefix(source) else {
+                return true;
+            };
+            if rel.as_os_str().is_empty() {
+                return true;
+            }
+            !should_exclude(rel, exclude_patterns)
+        });
+        for entry in scan_walker.filter_map(|e| e.ok()) {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(CANCELLED_MSG.into());
+            }
+            if entry.file_type().is_file() {
+                total_files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        p.update(
+            "archiving",
+            0,
+            total_files,
+            0,
+            total_bytes,
+            0.0,
+            format!(
+                "开始打包：共 {total_files} 个文件 ({})",
+                format_bytes_human(total_bytes)
+            ),
+        );
+    }
+
     let tar_gz = File::create(dest_tar_gz).map_err(|e| format!("创建压缩包失败: {e}"))?;
     let enc = GzEncoder::new(tar_gz, Compression::default());
     let mut tar = tar::Builder::new(enc);
@@ -149,6 +248,10 @@ fn archive_directory(
         !should_exclude(rel, exclude_patterns)
     });
 
+    let mut processed_files = 0usize;
+    let mut processed_bytes = 0u64;
+    let mut last_report = Instant::now();
+
     for entry in walker.filter_map(|e| e.ok()) {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             drop(tar);
@@ -164,8 +267,38 @@ fn archive_directory(
         }
         let archive_path = Path::new(&root_name).join(rel);
         if path.is_file() {
+            let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             tar.append_path_with_name(path, &archive_path)
                 .map_err(|e| format!("打包文件失败 ({}): {e}", path.display()))?;
+            processed_files += 1;
+            processed_bytes = processed_bytes.saturating_add(file_len);
+            if let Some(p) = progress {
+                if last_report.elapsed() >= Duration::from_millis(120)
+                    || processed_files >= total_files
+                {
+                    let ratio = if total_bytes > 0 {
+                        (processed_bytes as f64 / total_bytes as f64).min(0.99)
+                    } else if total_files > 0 {
+                        (processed_files as f64 / total_files as f64).min(0.99)
+                    } else {
+                        0.99
+                    };
+                    p.update(
+                        "archiving",
+                        processed_files,
+                        total_files,
+                        processed_bytes,
+                        total_bytes,
+                        ratio,
+                        format!(
+                            "打包中：{processed_files}/{total_files} 个文件 ({} / {})",
+                            format_bytes_human(processed_bytes),
+                            format_bytes_human(total_bytes)
+                        ),
+                    );
+                    last_report = Instant::now();
+                }
+            }
         } else if path.is_dir() {
             let _ = tar.append_dir(&archive_path, path);
         }
@@ -180,6 +313,17 @@ fn archive_directory(
     tar.finish().map_err(|e| format!("完成打包失败: {e}"))?;
 
     let size = std::fs::metadata(dest_tar_gz).map(|m| m.len()).unwrap_or(0);
+    if let Some(p) = progress {
+        p.update(
+            "archiving",
+            processed_files,
+            total_files.max(processed_files),
+            processed_bytes,
+            total_bytes.max(processed_bytes),
+            1.0,
+            format!("打包完成 ({})", format_bytes_human(size)),
+        );
+    }
     Ok(format!("目录已打包 ({size} 字节)"))
 }
 
@@ -271,6 +415,7 @@ pub async fn execute_single_task(
     task: &BackupTask,
     backup_dir: &Path,
     cancel: Option<&CancelToken>,
+    progress: Option<BackupProgressContext>,
 ) -> TaskResult {
     let start = Instant::now();
 
@@ -293,12 +438,34 @@ pub async fn execute_single_task(
                             Err(format!("源路径不存在: {}", src.display()))
                         } else if src.is_dir() {
                             let cancel_cloned = cancel.cloned();
+                            let progress_cloned = progress.clone();
                             tokio::task::spawn_blocking(move || {
-                                archive_directory(&src, &dest, &excludes, cancel_cloned.as_ref())
+                                archive_directory(
+                                    &src,
+                                    &dest,
+                                    &excludes,
+                                    cancel_cloned.as_ref(),
+                                    progress_cloned.as_ref(),
+                                )
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("打包线程异常: {e}")))
                         } else {
+                            let file_len = tokio::fs::metadata(&src)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            if let Some(p) = &progress {
+                                p.update(
+                                    "copying",
+                                    0,
+                                    1,
+                                    0,
+                                    file_len,
+                                    0.1,
+                                    format!("正在复制文件 ({})...", format_bytes_human(file_len)),
+                                );
+                            }
                             if let Some(parent) = dest.parent() {
                                 let _ = tokio::fs::create_dir_all(parent).await;
                             }
@@ -321,6 +488,11 @@ pub async fn execute_single_task(
                                     .map(|bytes| format!("文件已复制 ({bytes} 字节)"))
                                     .map_err(|e| format!("复制文件失败: {e}")),
                             };
+                            if copy_res.is_ok() {
+                                if let Some(p) = &progress {
+                                    p.update("copying", 1, 1, file_len, file_len, 1.0, "文件复制完成");
+                                }
+                            }
                             copy_res
                         }
                     }
@@ -336,6 +508,22 @@ pub async fn execute_single_task(
             } => match sanitize_output_name(output_name) {
                 Err(e) => Err(e),
                 Ok(safe_name) => {
+                    if let Some(p) = &progress {
+                        p.update(
+                            "scp",
+                            0,
+                            1,
+                            0,
+                            0,
+                            0.1,
+                            format!(
+                                "正在通过 SCP 拉取 {}@{}:{}...",
+                                user.trim(),
+                                host.trim(),
+                                remote_path.trim()
+                            ),
+                        );
+                    }
                     let dest = backup_dir.join(safe_name);
                     if let Some(parent) = dest.parent() {
                         let _ = tokio::fs::create_dir_all(parent).await;
@@ -356,7 +544,12 @@ pub async fn execute_single_task(
                         .arg(&dest);
 
                     match run_command_cancellable(cmd, cancel).await {
-                        Ok(out) if out.status.success() => Ok("SCP 拉取成功".into()),
+                        Ok(out) if out.status.success() => {
+                            if let Some(p) = &progress {
+                                p.update("scp", 1, 1, 0, 0, 1.0, "SCP 拉取完成");
+                            }
+                            Ok("SCP 拉取成功".into())
+                        }
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                             Err(format!("SCP 失败 ({:?}): {}", out.status.code(), stderr))
@@ -376,6 +569,9 @@ pub async fn execute_single_task(
             } => match sanitize_output_name(output_name) {
                 Err(e) => Err(e),
                 Ok(safe_name) => {
+                    if let Some(p) = &progress {
+                        p.update("command", 0, 1, 0, 0, 0.1, "正在执行自定义命令...");
+                    }
                     let dest = backup_dir.join(safe_name);
                     if let Some(parent) = dest.parent() {
                         let _ = tokio::fs::create_dir_all(parent).await;
@@ -396,6 +592,17 @@ pub async fn execute_single_task(
                                 .await
                                 .map(|m| m.len())
                                 .unwrap_or(0);
+                            if let Some(p) = &progress {
+                                p.update(
+                                    "command",
+                                    1,
+                                    1,
+                                    bytes,
+                                    bytes,
+                                    1.0,
+                                    format!("命令执行完成 ({})", format_bytes_human(bytes)),
+                                );
+                            }
                             Ok(format!("命令输出已保存 ({bytes} 字节)"))
                         }
                         Ok(out) => {
@@ -609,11 +816,21 @@ pub async fn run_backup_job(
         // 1. 依次执行所有已启用的备份任务
         let job_start = Instant::now();
         let mut fail_count = 0usize;
-        for task in cfg.tasks.iter().filter(|t| t.enabled) {
+        let enabled_tasks: Vec<&BackupTask> = cfg.tasks.iter().filter(|t| t.enabled).collect();
+        let total_tasks = enabled_tasks.len();
+        for (idx, task) in enabled_tasks.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
-            let result = execute_single_task(task, &backup_dir, Some(&cancel)).await;
+            let progress_ctx = BackupProgressContext {
+                state: state.clone(),
+                run_id: record.id.clone(),
+                current_task_index: idx + 1,
+                total_tasks,
+                task_name: task.name.clone(),
+            };
+            progress_ctx.update("starting", 0, 0, 0, 0, 0.0, "准备执行任务...");
+            let result = execute_single_task(task, &backup_dir, Some(&cancel), Some(progress_ctx)).await;
             if !result.success {
                 fail_count += 1;
             }
@@ -623,6 +840,9 @@ pub async fn run_backup_job(
                 break;
             }
         }
+
+        // 备份阶段完成，清空备份进度，由上传阶段进度条接管（如有上传）
+        state.set_active_backup(None);
 
         // 2. 按配置决定是否上传百度网盘（支持按日期子目录归档）
         let should_upload =
@@ -929,7 +1149,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let res = execute_single_task(&task, &temp_dir, Some(&cancel)).await;
+        let res = execute_single_task(&task, &temp_dir, Some(&cancel), None).await;
         let elapsed = start.elapsed();
 
         let _ = std::fs::remove_dir_all(&temp_dir);
