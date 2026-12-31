@@ -229,6 +229,8 @@ fn archive_directory(
     let tar_gz = File::create(dest_tar_gz).map_err(|e| format!("创建压缩包失败: {e}"))?;
     let enc = GzEncoder::new(tar_gz, Compression::default());
     let mut tar = tar::Builder::new(enc);
+    // 禁用 GNU sparse 格式，避免 AdGuard 等 BoltDB 稀疏文件在 Windows WinRAR 中报“不支持 sparse file”
+    tar.sparse(false);
 
     let root_name = source
         .file_name()

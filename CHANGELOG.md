@@ -1,5 +1,10 @@
 # 更新日志 (Changelog)
 
+## [v0.3.9] - 2026-12-31
+
+### 修复
+- **兼容 WinRAR 解压稀疏文件**：本地目录打包禁用 GNU sparse tar 扩展格式（`tar.sparse(false)`），修复 AdGuard Home 等 BoltDB 数据库文件（如 `sessions.db`、`stats.db`）打包后在 Windows WinRAR 中解压报「不支持 sparse file」的问题。
+
 ## [v0.3.8] - 2026-12-31
 
 ### 新增功能
