@@ -131,14 +131,15 @@ export default function App() {
     void checkAuth();
   }, [checkAuth]);
 
-  // 任务运行时每 1 秒自动刷新状态与实时进度
+  // 任务或单任务测试运行时每 1 秒自动刷新状态与实时进度
+  const hasActiveJob = Boolean(data?.is_running || data?.active_backup || data?.active_upload);
   useEffect(() => {
-    if (!authenticated || !data?.is_running) return;
+    if (!authenticated || !hasActiveJob) return;
     const t = setInterval(() => {
       void loadDashboard();
     }, 1000);
     return () => clearInterval(t);
-  }, [authenticated, data?.is_running, loadDashboard]);
+  }, [authenticated, hasActiveJob, loadDashboard]);
 
   const handleLogout = async () => {
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
@@ -310,6 +311,10 @@ export default function App() {
                       </Tag>
                       <TopbarCancelButton onDone={() => void loadDashboard()} />
                     </>
+                  ) : data?.active_backup ? (
+                    <Tag color="processing" style={{ margin: 0 }}>
+                      测试中 {data.active_backup.percent}%
+                    </Tag>
                   ) : (
                     <Tag color="success" style={{ margin: 0 }}>
                       服务正常
@@ -330,7 +335,13 @@ export default function App() {
                 ) : (
                   <>
                     {activeKey === 'overview' && <OverviewPage data={data} onRefresh={() => void loadDashboard()} />}
-                    {activeKey === 'tasks' && <TasksPage tasks={data.tasks} onRefresh={() => void loadDashboard()} />}
+                    {activeKey === 'tasks' && (
+                      <TasksPage
+                        tasks={data.tasks}
+                        activeBackup={data.active_backup}
+                        onRefresh={() => void loadDashboard()}
+                      />
+                    )}
                     {activeKey === 'schedule' && <SchedulePage data={data} onRefresh={() => void loadDashboard()} />}
                     {activeKey === 'baidu' && <BaiduPage data={data} onRefresh={() => void loadDashboard()} />}
                     {activeKey === 'logs' && <LogsPage initialLevel={data.logging.level} active={activeKey === 'logs'} />}

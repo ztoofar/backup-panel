@@ -9,6 +9,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Progress,
   Row,
   Select,
   Space,
@@ -26,14 +27,15 @@ import {
   UploadOutlined,
 } from '@ant-design/icons';
 import { apiRequest, formatBytes } from '../api/client';
-import type { BackupTask, SshKeyItem, TaskResult } from '../types';
+import type { BackupProgress, BackupTask, SshKeyItem, TaskResult } from '../types';
 
 interface Props {
   tasks: BackupTask[];
+  activeBackup?: BackupProgress | null;
   onRefresh: () => void;
 }
 
-export default function TasksPage({ tasks, onRefresh }: Props) {
+export default function TasksPage({ tasks, activeBackup, onRefresh }: Props) {
   const { message } = App.useApp();
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<BackupTask | null>(null);
@@ -122,6 +124,10 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
   const handleTestTask = async (record: BackupTask) => {
     setTestingId(record.id);
     const hide = message.loading(`正在测试任务「${record.name}」...`, 0);
+    const pollTimer = window.setInterval(() => {
+      onRefresh();
+    }, 800);
+    window.setTimeout(() => onRefresh(), 150);
     try {
       const res = await apiRequest<{ ok: boolean; result: TaskResult }>(`/api/tasks/${record.id}/test`, {
         method: 'POST',
@@ -137,7 +143,9 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
       hide();
       message.error(e instanceof Error ? e.message : '测试执行失败');
     } finally {
+      window.clearInterval(pollTimer);
       setTestingId(null);
+      onRefresh();
     }
   };
 
@@ -238,6 +246,22 @@ export default function TasksPage({ tasks, onRefresh }: Props) {
           </Space>
         }
       >
+        {activeBackup && (
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 4 }}>
+              <Typography.Text className="mono">
+                {activeBackup.task_name}
+                {activeBackup.total_tasks > 1
+                  ? ` (${activeBackup.current_task_index}/${activeBackup.total_tasks})`
+                  : ''}
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {activeBackup.message}
+              </Typography.Text>
+            </div>
+            <Progress percent={activeBackup.percent} status="active" />
+          </div>
+        )}
         <Table<BackupTask>
           rowKey="id"
           dataSource={tasks}

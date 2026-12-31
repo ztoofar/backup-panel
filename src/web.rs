@@ -629,8 +629,39 @@ async fn test_single_task(
         (t, PathBuf::from(&cfg.server.backup_dir))
     };
 
+    struct TestProgressGuard {
+        state: Arc<AppState>,
+        owned: bool,
+    }
+    impl Drop for TestProgressGuard {
+        fn drop(&mut self) {
+            if self.owned {
+                self.state.set_active_backup(None);
+            }
+        }
+    }
+
+    let track_progress = !state.is_running.load(Ordering::SeqCst);
+    let _progress_guard = TestProgressGuard {
+        state: state.clone(),
+        owned: track_progress,
+    };
+    let progress_ctx = if track_progress {
+        let ctx = backup::BackupProgressContext {
+            state: state.clone(),
+            run_id: format!("test-{}", task.id),
+            current_task_index: 1,
+            total_tasks: 1,
+            task_name: format!("测试：{}", task.name),
+        };
+        ctx.update("starting", 0, 0, 0, 0, 0.0, "准备执行测试...");
+        Some(ctx)
+    } else {
+        None
+    };
+
     let _ = tokio::fs::create_dir_all(&backup_dir).await;
-    let result = backup::execute_single_task(&task, &backup_dir, None, None).await;
+    let result = backup::execute_single_task(&task, &backup_dir, None, progress_ctx).await;
     Ok(Json(json!({
         "ok": result.success,
         "result": result
